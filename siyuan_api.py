@@ -25,6 +25,7 @@ import socket
 import subprocess
 import time
 import urllib.parse
+from typing import Optional
 
 import requests
 
@@ -585,12 +586,13 @@ def list_sy_files_in_dir(target_dir):
                   - hpath: 目标文档的 hpath（路径字符串）
 
     返回：
-      [(doc_name, doc_id), ...]  其中 doc_name 为文档标题的末段（用于显示）
+      [(doc_name, doc_id, created), ...]
+      doc_name 为文档标题的末段（用于显示）；created 为思源 blocks.created
+      （20261121160830 形式），用于「录入行无日期」兜底。
     """
     hpath = target_dir.get("hpath", "")
-    doc_id = target_dir.get("id", "")
 
-    sql = (f"SELECT id, content FROM blocks "
+    sql = (f"SELECT id, content, created FROM blocks "
            f"WHERE type='d' AND hpath LIKE '{hpath}/%' "
            f"ORDER BY hpath ASC")
     result = call_api("/api/query/sql", {"stmt": sql})
@@ -601,11 +603,12 @@ def list_sy_files_in_dir(target_dir):
         for row in rows:
             child_id = row.get("id", "")
             content = row.get("content", "")
+            created = row.get("created", "")
             if child_id:
                 # 从 content 提取标题（content 中第一段通常是标题文本）
                 # content 可能是纯文本，提取第一行作为 doc_name
                 title_line = content.strip().split("\n")[0] if content else child_id
-                sy_files.append((title_line, child_id))
+                sy_files.append((title_line, child_id, created))
     else:
         print(f"  ⚠️  SQL 查询目录子文档失败 [{hpath}]：{result.get('msg')}")
 
@@ -627,6 +630,61 @@ def get_block_kramdown(doc_id):
     if isinstance(data, dict):
         return data.get("kramdown", "")
     return ""
+
+
+# ============================================================
+#  报表文档写入（仅供 report.py 调用）
+# ============================================================
+def _sql_literal(value) -> str:
+    return "'" + str(value or "").replace("'", "''") + "'"
+
+
+def find_doc_by_title(title: str, notebook_id: str = "") -> Optional[str]:
+    """按文档标题查找文档 ID；可限定笔记本。查询失败返回 None（由调用方告警）。"""
+    conditions = [f"content = {_sql_literal(title)}"]
+    if notebook_id:
+        conditions.append(f"box = {_sql_literal(notebook_id)}")
+    sql = ("SELECT id FROM blocks WHERE type='d' AND "
+           + " AND ".join(conditions)
+           + " ORDER BY updated DESC LIMIT 1")
+    result = call_api("/api/query/sql", {"stmt": sql})
+    if result.get("code") != 0:
+        return None
+    rows = result.get("data") or []
+    if rows and isinstance(rows[0], dict):
+        return rows[0].get("id") or None
+    return None
+
+
+def create_doc_with_md(notebook_id: str, doc_title: str, markdown: str) -> Optional[str]:
+    """
+    在指定笔记本下创建文档并写入 Markdown，返回新文档 ID（失败 None）。
+
+    报表专用：首次运行且未配置 REPORT_DOC_ID 时使用。路径固定为标题，避免
+    在文件树中产生额外的层级文档。
+    """
+    path = "/" + str(doc_title or "错题进度追踪").strip()
+    result = call_api("/api/filetree/createDocWithMd", {
+        "notebook": notebook_id,
+        "path": path,
+        "markdown": markdown,
+    })
+    if result.get("code") != 0:
+        return None
+    data = result.get("data")
+    if isinstance(data, dict):
+        return data.get("id") or data.get("data") or None
+    return data or None
+
+
+def update_doc_markdown(doc_id: str, markdown: str) -> bool:
+    """全量覆盖文档 Markdown；成功返回 True。"""
+    result = call_api("/api/block/updateBlock", {
+        "id": doc_id,
+        "dataType": "markdown",
+        "data": markdown,
+    })
+    return result.get("code") == 0
 
 
 # ============================================================

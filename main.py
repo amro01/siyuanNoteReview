@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-思源笔记 —— 错题拼卷机 · 顶层编排入口（步骤5 收敛）
+思源笔记 —— 错题拼卷机 · 顶层编排入口
 
-职责：把「扫描 → 过滤 → 选题 → 出卷 → 统计」串成单一流程，
+职责：把「扫描 → 状态推算 → 选题 → 出卷 → 报表 → 统计」串成单一流程，
       自身不承载任何解析 / 网络 / 渲染细节。
 
 依赖方向（严格单向）：
     main → renderer → parser → siyuan_api → config
+    main → report   → parser / siyuan_api → config
 """
 
 from __future__ import annotations
@@ -33,11 +34,8 @@ from siyuan_api import (
     _ASSET_FETCH_FAILED,
 )
 from parser import (
-    # 数据模型
-    QuestionDoc,
-    # 解析
-    parse_latest_date,
-    parse_score_table,
+    # 状态推算
+    build_question_profile,
     # 分类 / 标题
     classify_document,
     shorten_title,
@@ -51,23 +49,16 @@ from renderer import (
     generate_html_answer,
     compile_with_layout,
 )
+from report import is_report_document, write_report
 
 
-def collect_documents(cfg):
+def collect_documents(cfg, today=None):
     """
-    连通性预检 + 扫描目标目录 + 过滤（排除最近练习），返回候选文档列表。
+    连通性预检 + 扫描目标目录 + 解析每道题的练习时序 → QuestionProfile 列表。
 
-    参数：
-      cfg: config.Config —— 已加载并注入单例的配置对象。
-
-    返回：
-      List[QuestionDoc] —— 通过日期过滤、待进入选题引擎的候选文档；
-      若无法连通（进程退出）/ 未找到目录 / 未找到文档，则返回空列表，
-      并在过程中打印与旧实现完全一致的提示信息。
+    报表文档在扫描阶段即按「文档 ID + 报表标题」双重过滤，绝不允许进入错题池。
     """
     # 0) 连通性预检（fail-fast）
-    #    先确认能连上思源，避免一路跑到 SQL 查询阶段才因超时失败，
-    #    也避免宿主机不可达时对每个文档重复等待完整的建连超时。
     if resolve_siyuan_base() is None:
         _scheme, _host, _port = _split_siyuan_url(cfg.siyuan_url)
         _probed = ", ".join(f"{h}:{_port}" for h in _candidate_hosts(_host))
@@ -95,8 +86,6 @@ def collect_documents(cfg):
     unmatched = [str(t).strip() for t in cfg.target_folders
                  if str(t).strip() not in matched_names]
 
-    # 未匹配项统一给出「可用范围 + 相近名称 + 修改方法」的文字提示；
-    # 部分匹配时只提示缺失项，已匹配的目录继续扫描。
     if unmatched or not target_dirs:
         explain_unmatched_targets(unmatched, partial=bool(target_dirs))
     if not target_dirs:
@@ -106,29 +95,31 @@ def collect_documents(cfg):
     for d in target_dirs:
         print(f"   📂 {d['name']}  (hpath: {d['hpath']}, id: {d['id']})")
 
-    # 2) 收集文档
-    all_docs = []  # [(doc_id, title, cat, score)]
-    # [DEBUG] 设置环境变量 DEBUG_KRAMDOWN=1 时，导出首个文档原始 Kramdown 便于排查
+    # 2) 收集文档与时序
+    profiles = []
     _debug_kramdown = os.environ.get("DEBUG_KRAMDOWN", "") == "1"
     _debug_kramdown_written = False
     for td in target_dirs:
         sy_files = list_sy_files_in_dir(td)
         print(f"\n📂 [{td['name']}] 找到 {len(sy_files)} 个文档")
 
-        for name, doc_id in sy_files:
+        for entry in sy_files:
+            name, doc_id = entry[0], entry[1]
+            created = entry[2] if len(entry) > 2 else None
             title = get_doc_title(doc_id)
             if title is None:
                 print(f"   ⚠️  {name} → 获取标题失败")
                 continue
+
+            if is_report_document(cfg, doc_id, title):
+                print(f"   ⏭️  跳过报表文档（防误扫隔离）: {shorten_title(title)}")
+                continue
+
             cat = classify_document(title)
             short = shorten_title(title)
-
-            print(f"   📄 {name} → {short}  [{cat}]")
-
             md = get_block_kramdown(doc_id)
 
-            # [DEBUG] 将第一个成功获取到的文档原始 Kramdown 写入 debug_kramdown.txt，
-            # 用于排查思源新版导出格式（IAL 位置、换行方式等）导致的正文提取为空问题。
+            # [DEBUG] 将第一个成功获取到的文档原始 Kramdown 写入 debug_kramdown.txt
             if _debug_kramdown and not _debug_kramdown_written and md:
                 try:
                     with open("debug_kramdown.txt", "w", encoding="utf-8") as _df:
@@ -143,42 +134,30 @@ def collect_documents(cfg):
                     print(f"   ⚠️  [DEBUG] 写入 debug_kramdown.txt 失败: {_e}")
                 _debug_kramdown_written = True
 
-            # 通过 Markdown 表格中的练习日期判断是否需要跳过
-            latest_date = parse_latest_date(md) if md else None
-            if latest_date is not None:
-                days_diff = (datetime.now().date() - latest_date.date()).days
-                if days_diff <= cfg.exclude_recent_days:
-                    short = shorten_title(title)
-                    print(f"   [跳过] 距上次练习/录入不足 {cfg.exclude_recent_days} 天：{short} (距今 {days_diff} 天)")
-                    continue
+            profile = build_question_profile(doc_id, title, md or "",
+                                             created_date=created, today=today)
+            profiles.append(profile)
+            state = profile.state
+            last = state.last_result or "无"
+            print(f"   📄 {name} → {short}  [{cat}]  "
+                  f"Stage {state.stage} | 最近 {last} | 跌落 {state.major_drops}")
 
-            score = parse_score_table(md) if md else None
-            if score is not None:
-                print(f"       总积分: {score}")
-            else:
-                print(f"       总积分: 未检测到积分表")
-
-            # 步骤3：改用 QuestionDoc（NamedTuple，兼容旧元组解包与下标访问）
-            all_docs.append(QuestionDoc(doc_id, title, cat, score))
-
-    if not all_docs:
+    if not profiles:
         print("\n❌ 未找到任何文档。")
-        print("   可能原因：目标目录下没有子文档（填的是叶子文档而非章节目录），")
-        print("   或全部文档都被 EXCLUDE_RECENT_DAYS 排除了。")
-        print("   请检查 TARGET_FOLDERS，或调小 EXCLUDE_RECENT_DAYS 后重试。")
+        print("   可能原因：目标目录下没有子文档（填的是叶子文档而非章节目录）。")
+        print("   请检查 TARGET_FOLDERS 配置。")
         return []
 
-    return all_docs
+    return profiles
 
 
 def main():
-    # 步骤1：配置改为显式加载，消除模块导入期副作用；
-    #        注入单例后供 siyuan_api / parser 内部按需读取。
     cfg = config_module.load_config()
     config_module.set_config(cfg)
     reset_resolved_base()
 
     now = datetime.now()
+    today = now.date()
     current_time_str = now.strftime('%Y-%m-%d %H:%M')
     file_time_str = now.strftime('%Y%m%d_%H%M')
 
@@ -192,29 +171,41 @@ def main():
     print("=" * 60)
 
     print(f"\n🎯 当前选题范围: {cfg.target_folders}")
-    print(f"   积分阈值: < {cfg.score_threshold} (已掌握跳过)")
     print(f"   目标页数: {cfg.min_pages} ~ {cfg.max_pages} 页")
-    print(f"   排除最近 {cfg.exclude_recent_days} 天内新增/复习的题目")
+    print(f"   冷却: 概念 {cfg.cooldown_concept}d / 思路 {cfg.cooldown_thinking}d / "
+          f"软失误 {cfg.cooldown_soft}d / Stage0→1 {cfg.cooldown_stage0_to_1}d / "
+          f"Stage1→2 {cfg.cooldown_stage1_to_2}d")
+    print(f"   毕业: 基础 {cfg.graduate_base_correct} / 易错 {cfg.graduate_easy_correct} / "
+          f"困难 {cfg.graduate_hard_correct} / 纯失误 {cfg.graduate_pure_slip_correct} 次正确")
+    print(f"   报表: {'开启 → ' + cfg.report_doc_title if cfg.report_enabled else '关闭'}")
     print()
 
-    # 0~2) 连通性预检 + 扫描 + 过滤
-    all_docs = collect_documents(cfg)
-    if not all_docs:
+    # 0~2) 连通性预检 + 扫描 + 时序解析
+    profiles = collect_documents(cfg, today=today)
+    if not profiles:
         return
 
-    # 3) 选题
+    # 3) 状态机选卷
     print(f"\n{'=' * 60}")
-    print("🎯 选题引擎启动")
+    print("🎯 选题引擎启动（间隔状态机 + 动态冷却）")
     print(f"{'=' * 60}")
 
-    selected = select_questions(all_docs)
+    selected = select_questions(profiles, today=today)
+
+    # 3.5) 报表：失败只告警，绝不阻断 PDF 主流程
+    print(f"\n{'=' * 60}")
+    print("📝 错题进度追踪报表")
+    print(f"{'=' * 60}")
+    report_ok, report_msg = write_report(profiles, cfg, today=today)
+    print(f"   {report_msg}")
+    if cfg.report_enabled and not report_ok:
+        print("   ⚠️  报表写入失败已隔离，继续生成 PDF。")
 
     if not selected:
         print("\n❌ 没有符合选题条件的题目。")
         return
 
     # 4) 生成练习卷 HTML → PDF
-    #    题目顺序完全保持选题引擎的输出；双栏/通栏与分页适配在 renderer 内完成。
     print(f"\n{'=' * 60}")
     print(f"📦 正在生成练习卷 HTML ({len(selected)} 道大题)……")
     success, msg = compile_with_layout(

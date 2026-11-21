@@ -3,7 +3,8 @@
 本文件是本仓库的**排版/分页/图片缩放**约定与踩坑记录。改动 `renderer.py` / `parser.py` 的排版相关代码前必须读完；
 其中标注 **不要拆** 的决策，拆除后会引起已修复的回归。
 
-技术栈：`main.py`（编排）→ `renderer.py`（HTML + WeasyPrint PDF）→ `parser.py`（解析/判定/估算）→ `siyuan_api.py` → `config.py`。
+技术栈：`main.py`（编排）→ `renderer.py`（HTML + WeasyPrint PDF）→ `parser.py`（解析/状态机/判定/估算）→ `siyuan_api.py` → `config.py`；
+`report.py`（思源进度报表）→ `parser.py` / `siyuan_api.py` → `config.py`。
 依赖方向严格单向，**parser 不得导入 renderer**。
 
 ---
@@ -191,7 +192,11 @@ python main.py
 ## 7. 关键代码锚点
 
 - `parser.py`：几何常量、`SCREENSHOT_DPI`、`get_image_size()`（带缓存）、`image_natural_width_px()`、
-  `image_width_ratio()`、`is_compact_item()`（宽度优先判定）、`estimate_compact_height()`（**仅用于配对排序**，非版面真值）。
+  `image_width_ratio()`、`is_compact_item()`（宽度优先判定）、`estimate_compact_height()`（**仅用于配对排序**，非版面真值）；
+  选卷侧：`parse_document_title()`、`clean_result_cell()`、`normalize_result()`、`parse_practice_table()`（6/5 列双模）、
+  `compute_state()`（Stage 0/1/2/3 + 冷却）、`build_question_profile()`、`select_questions()`（基础→易错→困难兜底）。
+- `report.py`：`build_report_markdown()`（状态快照/到期/趋势/红榜）、`write_report()`（全量覆盖 + 故障隔离）、
+  `is_report_document()`（按 ID + 标题双重防误扫）。
 - `renderer.py`：`_CSS_BASE`（含 `body{margin:0}`）、`_html_image_tag()`（只缩不放）、
   `_html_build_question_body(pad_px, end_html)`、`_layout_order()`（唯一顺序来源）、
   `generate_html_practice()`（inline-block 行 / 连续编号 / `.compact-row` 成员写入 `state.rows`；

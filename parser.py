@@ -5,10 +5,11 @@
 职责：
   1. 数据模型：QuestionDoc / QuestionItem（NamedTuple，保持元组下标契约）；
   2. Kramdown 清洗：IAL 剥离、标题识别、块文本/图片提取；
-  3. 内容解析：题目 / 答案 / 积分表 / 练习日期；
-  4. 分类与标题：基础/易错/困难归类与显示标题生成；
-  5. 版式估算：页数、紧凑题判定（按图片自然宽度占比）、半栏配对高度；
-  6. 选题引擎：初筛 → 分池 → 排序 → 限额入选 → 困难补充。
+  3. 内容解析：题目 / 答案 / 练习时序表（模板 6.1 与 04 双模）/ 旧积分表 / 日期；
+  4. 分类与标题：基础/易错/困难归类、无积分新标题与旧标题兼容；
+  5. 状态机：Stage 0/1/2/3、动态冷却、实质跌落与软失误降级、毕业判定；
+  6. 版式估算：页数、紧凑题判定（按图片自然宽度占比）、半栏配对高度；
+  7. 选题引擎：冷却过滤 → 分池 → 逾期/顽固度排序 → 限额入选 → 困难兜底。
 
 设计约束：
   - 依赖方向严格为 parser → siyuan_api → config，不反向依赖 siyuan_client；
@@ -21,8 +22,9 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import datetime
-from typing import List, NamedTuple, Optional
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import config as config_module
 from siyuan_api import get_block_kramdown, _get_pil_image, _HAS_PIL
@@ -140,22 +142,97 @@ def parse_latest_date(md_source):
 
 
 # ============================================================
-#  分类 / 标题格式化
+#  结果枚举 / 标题解析
 # ============================================================
+RESULT_CORRECT = "正确"
+RESULT_CONCEPT = "概念生疏"
+RESULT_THINKING = "思路"
+RESULT_READING = "读题错误"
+RESULT_CALC = "计算错误"
+
+STANDARD_RESULTS = (
+    RESULT_CORRECT,
+    RESULT_CONCEPT,
+    RESULT_THINKING,
+    RESULT_READING,
+    RESULT_CALC,
+)
+# 严重程度：多标签同格时取最严重者。
+RESULT_PRIORITY = {
+    RESULT_CONCEPT: 5,
+    RESULT_THINKING: 4,
+    RESULT_READING: 3,
+    RESULT_CALC: 2,
+    RESULT_CORRECT: 1,
+}
+MAJOR_RESULTS = frozenset((RESULT_CONCEPT, RESULT_THINKING))
+SOFT_RESULTS = frozenset((RESULT_READING, RESULT_CALC))
+ZERO_WIDTH_CHARS = "\u200b\u200c\u200d\ufeff"
+
+
+class DocumentTitle(NamedTuple):
+    """解析后的文档标题：题号 / 难度分类 / 题面描述。"""
+    number: str
+    category: str
+    description: str
+    raw: str
+
+
+def _clean_title_segment(text: str) -> str:
+    return re.sub(r'\s+', ' ', _strip_ial(text or '')).strip()
+
+
+def parse_document_title(full_title: str) -> DocumentTitle:
+    """
+    解析文档标题，兼容两类命名：
+
+      - 数学模板 6.1：22 易错 空间站徽章      （无末尾总积分 / 无 # 标签）
+      - 数学练习模板 04：07 易错 #价钱问题 1  （末尾数字为旧总积分）
+
+    返回 (number, category, description, raw)；无法识别的纯数字/空标题也会
+    安全降级（number 为空串、category 默认基础）。
+    """
+    raw = full_title or ""
+    last = _clean_title_segment(raw.split("/")[-1] if raw else "")
+
+    m = re.match(r'^\s*(\d+)[\s\.\-、:：]*(.*)$', last)
+    if m:
+        number = m.group(1)
+        rest = m.group(2).strip()
+    else:
+        number = ""
+        rest = last
+
+    cat_match = re.search(r'(困难|易错|基础)', rest)
+    if cat_match:
+        category = cat_match.group(1)
+        description = (rest[:cat_match.start()] + " " + rest[cat_match.end():]).strip()
+    else:
+        category = ""
+        description = rest
+
+    # 旧模板标题末尾的总积分（如 "... #价钱问题 1"）不属于题面描述。
+    description = re.sub(r'\s+\d+\s*$', '', description).strip()
+    description = re.sub(r'\s+', ' ', description).strip()
+
+    if not category:
+        if "困难" in raw:
+            category = "困难"
+        elif "易错" in raw:
+            category = "易错"
+        else:
+            category = "基础"
+
+    return DocumentTitle(number, category, description, raw)
+
+
 def classify_document(title):
-    t = title
-    if "困难" in t:
-        return "困难"
-    if "易错" in t:
-        return "易错"
-    if "基础" in t:
-        return "基础"
-    return "基础"
+    return parse_document_title(title).category
 
 
 def extract_parent_ds(title):
     parts = title.lstrip("/").split("/")
-    if len(parts) >= 1:
+    if len(parts) >= 2:
         first = parts[0]
         m = re.search(r'([A-Z]+\d+)', first)
         if m:
@@ -165,17 +242,18 @@ def extract_parent_ds(title):
             if target in first:
                 return target
         return first.split("#")[0].strip()
+    # 单段标题（没有父目录路径）不应把标题本身当成 DS 编号。
+    if parts:
+        m = re.fullmatch(r'([A-Z]+\d+)', parts[0].strip())
+        if m:
+            return m.group(1)
     return ""
 
 
 def format_question_title(full_title):
     parent_ds = extract_parent_ds(full_title)
-
-    parts = full_title.split("/")
-    last = parts[-1] if parts else full_title
-
-    num_match = re.search(r'(\d+)', last)
-    doc_num = num_match.group(1) if num_match else ""
+    parsed = parse_document_title(full_title)
+    doc_num = parsed.number
 
     if parent_ds and doc_num:
         return f"{parent_ds}: {doc_num}"
@@ -184,15 +262,20 @@ def format_question_title(full_title):
     elif doc_num:
         return doc_num
     else:
-        clean = last.split("#")[0].strip()
+        last = full_title.split("/")[-1] if full_title else ""
+        clean = re.sub(r'\s+\d+\s*$', '', last.split("#")[0]).strip()
         return clean
 
 
 def shorten_title(title):
-    parts = title.split("/")
-    last = parts[-1] if parts else title
-    clean = last.split("#")[0].strip()
-    return clean
+    """控制台展示用短标题：去掉父路径与旧模板末尾总积分，保留 # 标签。"""
+    parsed = parse_document_title(title)
+    if parsed.number:
+        parts = [parsed.number, parsed.category, parsed.description]
+        return " ".join(p for p in parts if p).strip()
+    if parsed.description:
+        return parsed.description
+    return _clean_title_segment(title.split("/")[-1] if title else "")
 
 
 # ============================================================
@@ -263,6 +346,433 @@ def parse_score_table(md_source):
 
     # 所有数据行都遍历完仍未找到数字
     return None
+
+
+# ============================================================
+#  练习记录表解析（数学模板 6.1 / 数学练习模板 04 双模）
+# ============================================================
+class PracticeRecord(NamedTuple):
+    """一次录入/练习记录：日期 + 归一化结果 + 行类型（录入/练习）。"""
+    date: date
+    result: str
+    kind: str
+
+
+def clean_result_cell(value) -> str:
+    """
+    清洗表格结果单元格：剥离 IAL、HTML <span>、零宽空格、# 号与多余空白。
+
+    思源导出的标签实际形如 ``\u200b<span data-type="tag">思路</span>\u200b``，
+    因此不能直接对原始文本做枚举比较。
+    """
+    if value is None:
+        return ""
+    s = str(value)
+    s = re.sub(r'\{:\s*[^}]*\}', '', s)
+    s = re.sub(r'<[^>]*>', '', s)
+    s = (s.replace('&nbsp;', ' ')
+          .replace('&amp;', '&')
+          .replace('&lt;', '<')
+          .replace('&gt;', '>'))
+    s = "".join(ch for ch in s if ch not in ZERO_WIDTH_CHARS)
+    s = s.replace('#', ' ')
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+def _is_blank_result_text(text: str) -> bool:
+    return (not text) or text.strip() in ("-", "—", "–", "无", "/")
+
+
+def normalize_result(value) -> Optional[str]:
+    """
+    将单元格文本归一化为 5 个标准结果之一，无法识别返回 None。
+
+    - 旧模板数字：1 → 正确，-1 → 思路，0 → 计算错误；
+    - 同一单元格多个标签：按严重程度 概念生疏 > 思路 > 读题错误 > 计算错误 > 正确 取主结果。
+    """
+    text = clean_result_cell(value)
+    if _is_blank_result_text(text):
+        return None
+
+    if text in ("1", "+1"):
+        return RESULT_CORRECT
+    if text in ("-1", "−1", "－1"):
+        return RESULT_THINKING
+    if text in ("0", "0.0"):
+        return RESULT_CALC
+
+    for result in sorted(STANDARD_RESULTS, key=lambda r: RESULT_PRIORITY[r], reverse=True):
+        if result in text:
+            return result
+
+    # 常见简写 / 同义文本。
+    if "概念" in text or "生疏" in text:
+        return RESULT_CONCEPT
+    if "思路" in text:
+        return RESULT_THINKING
+    if "读题" in text:
+        return RESULT_READING
+    if "计算" in text:
+        return RESULT_CALC
+    if text in ("对", "√", "✓") or "正确" in text:
+        return RESULT_CORRECT
+    return None
+
+
+def _coerce_date(value) -> Optional[date]:
+    """把 datetime / date / 思源时间戳（20261121160830 或毫秒整数）转为 date。"""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, (int, float)):
+        try:
+            ts = float(value)
+            if ts > 1e11:   # 毫秒
+                ts /= 1000.0
+            return datetime.fromtimestamp(ts).date()
+        except (OverflowError, OSError, ValueError):
+            return None
+    text = str(value).strip()
+    if not text:
+        return None
+    m = re.search(r'(\d{4})\s*[-年/]\s*(\d{1,2})\s*[-月/]\s*(\d{1,2})', text)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
+    m = re.match(r'^(\d{4})(\d{2})(\d{2})', text)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
+    return None
+
+
+def _table_blocks(md_source: str) -> List[List[str]]:
+    blocks: List[List[str]] = []
+    current: List[str] = []
+    for line in (md_source or "").splitlines():
+        if line.strip().startswith("|"):
+            current.append(line)
+        elif current:
+            blocks.append(current)
+            current = []
+    if current:
+        blocks.append(current)
+    return blocks
+
+
+def _is_separator_row(line: str) -> bool:
+    return bool(re.fullmatch(r'[\s|:\-]+', line or "")) and "-" in (line or "")
+
+
+def parse_practice_table(md_source, created_date=None, today=None) -> List[PracticeRecord]:
+    """
+    解析文档中的「录入与练习日期 / 对错 / 积分 / 总积分 / 错误类型」表。
+
+    兼容：
+      - 6 列新模板（含「错误类型」）：第 6 列非空时**一律优先**，不回退第 3 列；
+      - 5 列旧模板：第 3 列 1 / -1 / 0 → 正确 / 思路 / 计算错误；
+      - 空白占位行（日期与结果均空）跳过；
+      - 「录入」行无日期：按最早练习日期 → 文档创建时间 → today 兜底；
+      - 「录入」行无结果或第 3 列为 `-`：视为以「思路」录入的 Stage 0 初始状态。
+
+    返回按表格顺序排列的 PracticeRecord 列表。
+    """
+    if not md_source:
+        return []
+
+    target_lines = None
+    for block in _table_blocks(md_source):
+        for line in block:
+            if "录入与练习日期" in line and "总积分" in line:
+                target_lines = block
+                break
+        if target_lines is not None:
+            break
+    if target_lines is None:
+        return []
+
+    header_idx = next(
+        (i for i, line in enumerate(target_lines)
+         if "录入与练习日期" in line and "总积分" in line),
+        0,
+    )
+    header_parts = target_lines[header_idx].split("|")
+
+    def find_col(*names):
+        for idx, cell in enumerate(header_parts):
+            cleaned = clean_result_cell(cell)
+            if any(name in cleaned for name in names):
+                return idx
+        return None
+
+    date_idx = find_col("录入与练习日期")
+    result_idx = find_col("对错")
+    error_idx = find_col("错误类型")
+    if date_idx is None:
+        return []
+
+    rows = []
+    for line in target_lines[header_idx + 1:]:
+        if _is_separator_row(line):
+            continue
+        parts = line.split("|")
+        if len(parts) <= date_idx:
+            continue
+        cells = [p.strip() for p in parts]
+
+        kind = ""
+        for cell in cells:
+            cleaned = clean_result_cell(cell)
+            if cleaned in ("录入", "练习"):
+                kind = cleaned
+                break
+
+        row_date = _coerce_date(cells[date_idx]) if date_idx < len(cells) else None
+        error_raw = cells[error_idx] if error_idx is not None and error_idx < len(cells) else ""
+        old_raw = cells[result_idx] if result_idx is not None and result_idx < len(cells) else ""
+
+        # 预置空白占位行：既没有日期，也没有任何结果。
+        if not kind and row_date is None and _is_blank_result_text(clean_result_cell(error_raw)) \
+                and _is_blank_result_text(clean_result_cell(old_raw)):
+            continue
+        if kind == "练习" and row_date is None and _is_blank_result_text(clean_result_cell(error_raw)) \
+                and _is_blank_result_text(clean_result_cell(old_raw)):
+            continue
+        if kind not in ("录入", "练习") and row_date is None:
+            continue
+
+        rows.append({
+            "kind": kind or "练习",
+            "date": row_date,
+            "error_raw": error_raw,
+            "old_raw": old_raw,
+        })
+
+    practice_dates = [r["date"] for r in rows if r["kind"] == "练习" and r["date"] is not None]
+    earliest_practice = min(practice_dates) if practice_dates else None
+    fallback_today = _coerce_date(today) or date.today()
+    fallback_created = _coerce_date(created_date)
+
+    records: List[PracticeRecord] = []
+    for row in rows:
+        error_clean = clean_result_cell(row["error_raw"])
+        if not _is_blank_result_text(error_clean):
+            # 第 6 列非空：以它为准，即使第 3 列有值也不覆盖（即便无法识别也不回退）。
+            result = normalize_result(error_clean)
+        else:
+            result = normalize_result(row["old_raw"])
+
+        if row["kind"] == "录入":
+            if result is None:
+                result = RESULT_THINKING
+            rec_date = row["date"] or earliest_practice or fallback_created or fallback_today
+        else:
+            rec_date = row["date"]
+            if rec_date is None or result is None:
+                continue
+        records.append(PracticeRecord(rec_date, result, row["kind"]))
+
+    # 稳定排序：日期升序；同日时“录入”始终在“练习”之前。
+    records.sort(key=lambda r: (r.date, 0 if r.kind == "录入" else 1))
+    return records
+
+
+# ============================================================
+#  间隔状态机（Stage 0/1/2/3 + 动态冷却）
+# ============================================================
+@dataclass
+class PracticeState:
+    """一道题在当前时点的推导状态（每次运行从历史记录实时重算，不落库）。"""
+
+    stage: int = 0
+    last_date: Optional[date] = None
+    last_result: Optional[str] = None
+    cooldown_days: int = 0
+    consecutive_correct: int = 0
+    major_drops: int = 0          # 录入之后的 概念生疏/思路 实质跌落次数
+    soft_slips: int = 0           # 读题/计算 软失误累计
+    soft_demotions: int = 0       # 软失误触发的降级次数
+    soft_streak: int = 0          # 连续软失误
+    stage_soft_count: int = 0     # 当前 Stage 内累计软失误
+    initial_result: Optional[str] = None
+    initial_date: Optional[date] = None
+    graduation_date: Optional[date] = None
+    stage0_since: Optional[date] = None
+    pure_slip: bool = True        # 从录入至今从未出现概念生疏/思路
+    history: Tuple[PracticeRecord, ...] = ()
+
+    @property
+    def graduated(self) -> bool:
+        return self.stage >= 3
+
+    @property
+    def initial_major(self) -> bool:
+        return self.initial_result in MAJOR_RESULTS
+
+    def days_since_last(self, today: Optional[date] = None) -> Optional[int]:
+        if self.last_date is None:
+            return None
+        today = _coerce_date(today) or date.today()
+        return max(0, (today - self.last_date).days)
+
+    def overdue_ratio(self, today: Optional[date] = None) -> float:
+        """逾期度 = 距上次练习天数 / 当前目标冷却天数；无历史视为极高优先。"""
+        days = self.days_since_last(today)
+        if days is None:
+            return 999.0
+        return days / max(1, self.cooldown_days)
+
+    def stubborn_weight(self, cfg=None) -> float:
+        cfg = cfg or _cfg()
+        # 录入即概念/思路也视为一次严重错因，参与池内优先级（但不计入“跌落次数”展示）。
+        major_events = self.major_drops + (1 if self.initial_major else 0)
+        return (major_events * cfg.stubborn_major_weight
+                + self.soft_slips * cfg.stubborn_soft_weight)
+
+    def trajectory(self, limit: int = 5) -> str:
+        results = [r.result for r in self.history[-limit:]]
+        return " → ".join(results)
+
+
+def _graduation_threshold(category: str, pure_slip: bool, cfg) -> int:
+    if pure_slip:
+        return max(1, cfg.graduate_pure_slip_correct)
+    if category == "困难":
+        return max(1, cfg.graduate_hard_correct)
+    if category == "易错":
+        return max(1, cfg.graduate_easy_correct)
+    return max(1, cfg.graduate_base_correct)
+
+
+def compute_state(records: Sequence[PracticeRecord], category: str, cfg=None) -> PracticeState:
+    """
+    按 [日期, 归一化结果] 时序实时推算 Stage / 冷却 / 跌落次数。
+
+    规则要点：
+      - 录入行只建立 Stage 0 基线，不视为一次“跌落”；
+      - 概念生疏 / 思路 → Stage 0，实质跌落 +1；
+      - 读题 / 计算 → 冻结 Stage；连续 2 次或同 Stage 累计 3 次 → 降 1 级；
+      - 正确 → Stage 0→1→2，达到毕业条件（基础 2 / 易错困难 3 / 纯失误 2）→ Stage 3；
+      - “有效间隔”按不夹带失误的连续正确记录计数；是否到冷却时间由选卷层过滤。
+    """
+    cfg = cfg or _cfg()
+    history = tuple(records or ())
+    state = PracticeState(history=history)
+
+    for index, rec in enumerate(history):
+        if index == 0:
+            state.initial_result = rec.result
+            state.initial_date = rec.date
+            state.stage0_since = rec.date
+            state.last_date = rec.date
+            state.last_result = rec.result
+            state.pure_slip = rec.result not in MAJOR_RESULTS
+            state.cooldown_days = 0
+            continue
+
+        if state.stage >= 3:
+            # 已毕业题不再参与状态演进，但保留完整历史供报表溯源。
+            state.last_date = rec.date
+            state.last_result = rec.result
+            continue
+
+        if rec.result == RESULT_CORRECT:
+            state.consecutive_correct += 1
+            state.soft_streak = 0
+            threshold = _graduation_threshold(category, state.pure_slip, cfg)
+            if state.consecutive_correct >= threshold:
+                state.stage = 3
+                state.graduation_date = rec.date
+                state.cooldown_days = 0
+            else:
+                old_stage = state.stage
+                if state.stage == 0:
+                    state.stage = 1
+                    state.cooldown_days = max(0, cfg.cooldown_stage0_to_1)
+                elif state.stage == 1:
+                    state.stage = 2
+                    state.cooldown_days = max(0, cfg.cooldown_stage1_to_2)
+                else:
+                    state.stage = 2
+                    state.cooldown_days = max(0, cfg.cooldown_stage2)
+                if old_stage != state.stage:
+                    state.stage_soft_count = 0
+                    if state.stage == 0:
+                        state.stage0_since = rec.date
+
+        elif rec.result in MAJOR_RESULTS:
+            state.stage = 0
+            state.major_drops += 1
+            state.consecutive_correct = 0
+            state.soft_streak = 0
+            state.stage_soft_count = 0
+            state.stage0_since = rec.date
+            state.pure_slip = False
+            state.cooldown_days = max(
+                0,
+                cfg.cooldown_concept if rec.result == RESULT_CONCEPT
+                else cfg.cooldown_thinking,
+            )
+
+        elif rec.result in SOFT_RESULTS:
+            state.soft_slips += 1
+            state.consecutive_correct = 0
+            state.soft_streak += 1
+            state.stage_soft_count += 1
+            old_stage = state.stage
+            if (state.soft_streak >= max(1, cfg.soft_slip_consecutive_demote)
+                    or state.stage_soft_count >= max(1, cfg.soft_slip_stage_demote)):
+                state.stage = max(0, state.stage - 1)
+                state.soft_demotions += 1
+                state.soft_streak = 0
+                state.stage_soft_count = 0
+                if state.stage == 0 and old_stage != 0:
+                    state.stage0_since = rec.date
+            state.cooldown_days = max(0, cfg.cooldown_soft)
+
+        state.last_date = rec.date
+        state.last_result = rec.result
+
+    return state
+
+
+@dataclass
+class QuestionProfile:
+    """扫描阶段得到的题目画像：元数据 + 历史记录 + 推导状态 + 原始 Kramdown。"""
+
+    doc_id: str
+    title: str
+    category: str
+    history: Tuple[PracticeRecord, ...]
+    state: PracticeState
+    md: str = ""
+    created_date: Optional[date] = None
+
+    def short_title(self) -> str:
+        return shorten_title(self.title)
+
+
+def build_question_profile(doc_id: str, title: str, md: str,
+                           created_date=None, today=None) -> QuestionProfile:
+    category = classify_document(title)
+    history = tuple(parse_practice_table(md, created_date=created_date, today=today))
+    state = compute_state(history, category)
+    return QuestionProfile(
+        doc_id=doc_id,
+        title=title,
+        category=category,
+        history=history,
+        state=state,
+        md=md or "",
+        created_date=_coerce_date(created_date),
+    )
 
 
 # ============================================================
@@ -583,107 +1093,180 @@ def estimate_compact_height(item):
 
 
 # ============================================================
-#  选题引擎 (Selection Engine) — 升级版
+#  选题引擎 (Selection Engine) — 状态机 + 冷却 + 优先级
 # ============================================================
-def select_questions(all_docs):
-    """
-    all_docs: [(doc_id, title, category, score), ...]
-    返回最终入选的文档列表 [(doc_id, title, cat, score, text, images, answer_md), ...]
+def is_report_document(cfg, doc_id: str, title: str) -> bool:
+    """报表文档硬隔离：按文档 ID 与标题双重过滤。"""
+    if cfg.report_doc_id and doc_id == cfg.report_doc_id:
+        return True
+    if cfg.report_doc_title:
+        last = (title or "").strip().rstrip("/").split("/")[-1].strip()
+        if last == cfg.report_doc_title:
+            return True
+    return False
 
-    升级 v2 排序与选择逻辑：
-      1. 初筛：总积分 < SCORE_THRESHOLD 或 积分未检测到 → 进入候选池
-      2. 分类：按 cat 分入"基础"、"易错"、"困难"三个池
-      3. 排序：每个池均按积分升序排序（积分越低 → 错误越多 → 越优先）
-      4. 入选顺序：先遍历加入"基础"题，再遍历加入"易错"题
-      5. 困难补充：如果页数不足 MIN_PAGES，从"困难"池按积分升序补充
-      6. 页数上限：每次添加前检查 estimate_total_pages(selected) 是否已达 MAX_PAGES，
-         如果已达上限，立即停止添加任何题目
+
+def _coerce_profile(entry, today=None) -> QuestionProfile:
+    if isinstance(entry, QuestionProfile):
+        return entry
+    doc_id, title = entry[0], entry[1]
+    md = entry[6] if len(entry) > 6 and isinstance(entry[6], str) else ""
+    if not md:
+        md = get_block_kramdown(doc_id) or ""
+    return build_question_profile(doc_id, title, md, today=today)
+
+
+def _is_candidate_due(profile: QuestionProfile, today: date, cfg) -> bool:
+    state = profile.state
+    if state.graduated:
+        return False
+    if state.last_date is None:
+        return True
+    if state.last_date > today:
+        return True
+    return (today - state.last_date).days >= max(0, state.cooldown_days)
+
+
+def _is_heavy_stage0(profile: QuestionProfile, cfg) -> bool:
+    state = profile.state
+    if state.stage != 0:
+        return False
+    drops = state.major_drops + (1 if state.initial_major else 0)
+    return drops >= max(1, cfg.stage0_heavy_drop_threshold)
+
+
+def _interleave_heavy_stage0(profiles: List[QuestionProfile], cfg) -> List[QuestionProfile]:
+    """
+    池内已按逾期度/顽固度降序；当高跌落 Stage 0 连续堆积超过上限时，
+    与后面最近的 Stage 1/2 巩固题交换位置，避免整卷都是“硬骨头”。
+    """
+    limit = cfg.stage0_max_consecutive
+    if limit <= 0:
+        return profiles
+    arr = list(profiles)
+    run = 0
+    for i in range(len(arr)):
+        if _is_heavy_stage0(arr[i], cfg):
+            run += 1
+            if run > limit:
+                j = next((k for k in range(i + 1, len(arr))
+                          if not _is_heavy_stage0(arr[k], cfg)), None)
+                if j is not None:
+                    arr[i], arr[j] = arr[j], arr[i]
+                    run = 0
+                else:
+                    run = 0
+        else:
+            run = 0
+    return arr
+
+
+def _pool_priority_key(profile: QuestionProfile, today: date, cfg):
+    state = profile.state
+    return (-round(state.overdue_ratio(today), 6),
+            -round(state.stubborn_weight(cfg), 6),
+            profile.doc_id)
+
+
+def _profile_to_item(profile: QuestionProfile, today: date):
+    md = profile.md or get_block_kramdown(profile.doc_id) or ""
+    profile.md = md
+    parsed = parse_question(md) if md else None
+    if not parsed:
+        return None
+    state = profile.state
+    print(f"   ✅ [{profile.category}] {profile.short_title()} | "
+          f"Stage {state.stage} | 最近 {state.last_result or '无'} | "
+          f"逾期 {state.overdue_ratio(today):.2f}x | 跌落 {state.major_drops} 次")
+    return QuestionItem(profile.doc_id, profile.title, profile.category, None,
+                        parsed["text"], parsed["images"], md)
+
+
+def select_questions(entries, today=None):
+    """
+    entries: QuestionProfile 列表（也兼容旧的 [(doc_id, title, cat, score), ...]）。
+
+    返回最终入选的 QuestionItem 列表。选卷规则：
+      1. 已毕业（Stage 3）不入选；
+      2. 距上次练习天数 < 当前目标冷却天数 → 跳过；
+      3. 池间顺序：基础 → 易错 → 困难（困难仅在前两池用尽仍不足 MIN_PAGES 时兜底）；
+      4. 池内按「逾期度、顽固度」降序，并对高跌落 Stage 0 做适度穿插；
+      5. 每加一题前检查 MAX_PAGES。
     """
     cfg = _cfg()
-    score_threshold = cfg.score_threshold
-    min_pages = cfg.min_pages
-    max_pages = cfg.max_pages
+    today = _coerce_date(today) or date.today()
 
-    # 1) 初筛：总积分 < SCORE_THRESHOLD 或 积分未检测到
-    eligible = []
-    skipped_texts = []
-    for d in all_docs:
-        doc_id, title, cat, score = d[:4]
-        if score is not None:
-            if score >= score_threshold:
-                short = shorten_title(title)
-                skipped_texts.append(short)
-                print(f"跳过已掌握题目：{short}")
-                continue
-        eligible.append(d)
+    profiles: List[QuestionProfile] = []
+    for entry in entries or []:
+        profile = _coerce_profile(entry, today)
+        if is_report_document(cfg, profile.doc_id, profile.title):
+            print(f"   ⏭️  跳过报表文档：{profile.short_title()}")
+            continue
+        profiles.append(profile)
 
-    if skipped_texts:
-        print()
+    pools: Dict[str, List[QuestionProfile]] = {"基础": [], "易错": [], "困难": []}
+    skipped_cooling = 0
+    skipped_graduated = 0
+    for p in profiles:
+        if p.state.graduated:
+            skipped_graduated += 1
+            continue
+        if not _is_candidate_due(p, today, cfg):
+            skipped_cooling += 1
+            continue
+        pools.setdefault(p.category, []).append(p)
 
-    # 2) 分类收集
-    pools = {"基础": [], "易错": [], "困难": []}
-    for d in eligible:
-        cat = d[2]
-        pools.setdefault(cat, []).append(d)
+    for name in pools:
+        pools[name].sort(key=lambda p: _pool_priority_key(p, today, cfg))
+        pools[name] = _interleave_heavy_stage0(pools[name], cfg)
 
-    def fetch_content(item):
-        doc_id, title, cat, score = item[:4]
-        md = get_block_kramdown(doc_id)
-        parsed = parse_question(md) if md else None
-        if parsed:
-            return QuestionItem(doc_id, title, cat, score,
-                                parsed["text"], parsed["images"], md)
-        return None
+    print(f"🎯 候选池: 基础 {len(pools['基础'])} / 易错 {len(pools['易错'])} / "
+          f"困难 {len(pools['困难'])}（冷却中 {skipped_cooling}，已毕业 {skipped_graduated}）")
 
-    # 3) 对每个池按积分升序排序（积分越低表示错误越多，越优先入选）
-    #    注意：score 为 None 的题目视为"最优先"（未检测到积分表 = 全新题目）
-    def sort_by_score_asc(d):
-        """积分升序排序 key：None 视为 -1（最优先）"""
-        s = d[3]
-        return -1 if s is None else s
+    selected: List[QuestionItem] = []
+    page_cap_hit = False
 
-    for cat_name in pools:
-        pools[cat_name].sort(key=sort_by_score_asc)
+    def try_add(profile: QuestionProfile) -> bool:
+        if estimate_total_pages(selected) >= cfg.max_pages:
+            return False
+        item = _profile_to_item(profile, today)
+        if item:
+            selected.append(item)
+        return True
 
-    # 4) 按顺序入选：先基础，再易错
-    selected = []
-    for cat in ["基础", "易错"]:
-        for d in pools.get(cat, []):
-            # 检查页数上限：如果已达 MAX_PAGES，停止添加
-            if estimate_total_pages(selected) >= max_pages:
-                print(f"   ⏹️  已达最大页数限制 {max_pages} 页，停止添加 {cat} 题")
+    # 1) 基础 → 易错（严格保持池间顺序）
+    for cat in ("基础", "易错"):
+        for profile in pools.get(cat, []):
+            if estimate_total_pages(selected) >= cfg.max_pages:
+                print(f"   ⏹️  已达最大页数限制 {cfg.max_pages} 页，停止添加{cat}题")
+                page_cap_hit = True
                 break
-            item = fetch_content(d)
-            if item:
-                selected.append(item)
+            try_add(profile)
+        if page_cap_hit:
+            break
 
-    # 5) 页数不足 MIN_PAGES 时，从困难池按积分升序补充
     current_pages = estimate_total_pages(selected)
     print(f"📊 当前已选题数: {len(selected)}，估算页数: ~{current_pages} 页")
 
-    if current_pages < min_pages and pools.get("困难"):
-        needed = pools["困难"]
-        # 困难池已按积分升序排序，优先选择错误最多的困难题
-        print(f"📌 页数不足 {min_pages} 页，从困难池补充（按积分升序，共 {len(needed)} 道候选题）……")
-
-        for d in needed:
-            if estimate_total_pages(selected) >= min_pages:
+    # 2) 困难池仅在前两池用尽且仍不足 MIN_PAGES 时兜底
+    if not page_cap_hit and current_pages < cfg.min_pages and pools["困难"]:
+        print(f"📌 页数不足 {cfg.min_pages} 页，从困难池兜底补充"
+              f"（共 {len(pools['困难'])} 道候选题）……")
+        for profile in pools["困难"]:
+            if estimate_total_pages(selected) >= cfg.min_pages:
                 break
-            # 补充时也要检查最大页数限制
-            if estimate_total_pages(selected) >= max_pages:
-                print(f"   ⏹️  已达最大页数限制 {max_pages} 页，停止补充困难题")
+            if estimate_total_pages(selected) >= cfg.max_pages:
+                print(f"   ⏹️  已达最大页数限制 {cfg.max_pages} 页，停止补充困难题")
                 break
-            item = fetch_content(d)
-            if item:
-                selected.append(item)
-                print(f"   ➕ 补充困难题: {shorten_title(d[1])} (积分: {d[3]})")
-    elif current_pages < min_pages:
+            if try_add(profile):
+                print(f"   ➕ 补充困难题: {profile.short_title()}")
+    elif current_pages < cfg.min_pages:
         yellow = "\033[93m"
         reset = "\033[0m"
         print(f"\n{yellow}{'⚠️ ' * 10}")
-        print(f"  ⚠️  警告：当前仅 ~{current_pages} 页，不足 {min_pages} 页，")
+        print(f"  ⚠️  警告：当前仅 ~{current_pages} 页，不足 {cfg.min_pages} 页，")
         print('       且无"困难"题可补充。请考虑增加 TARGET_FOLDERS 范围')
-        print(f"       或降低 SCORE_THRESHOLD 阈值。")
+        print(f"       或调整冷却/毕业参数。")
         print(f"{'⚠️ ' * 10}{reset}\n")
 
     final_pages = estimate_total_pages(selected)

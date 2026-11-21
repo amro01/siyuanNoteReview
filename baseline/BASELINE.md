@@ -68,3 +68,44 @@ python siyuan_client.py > baseline/run.log 2>&1
 
 - 项目解释器是 **conda 环境 `note`**（`/home/deep/miniconda3/envs/note/bin/python`，Python 3.10.20），**不是** base 环境的 `python3`（base 缺少 weasyprint）。
 - 系统已具备 WeasyPrint 依赖库（`libpango-1.0` / `libcairo2`）与中文字体（Noto Sans CJK SC、WenQuanYi Micro Hei、Microsoft YaHei）。
+
+---
+
+# v3.0 算法升级与旧基线对照
+
+> 2026-11-21。旧基线由「线性积分累计 + `SCORE_THRESHOLD` + `EXCLUDE_RECENT_DAYS`」产生；
+> v3.0 改为「[日期, 归一化结果] 时序 → Stage 状态机 → 动态冷却 → 逾期/顽固度选卷」。
+> 因此旧签名的「因积分达标跳过 56 / 最终选题 28」**不再作为回归门槛**。
+
+## 变更对照
+
+| 旧机制 | v3.0 替代 | 行为差异 |
+|---|---|---|
+| `SCORE_THRESHOLD` 总积分阈值 | Stage 3 已毕业 | 毕业由连续正确次数决定，不再看累计积分 |
+| `EXCLUDE_RECENT_DAYS` 固定排除 | 按最后事件/阶段动态冷却 | 概念 2d、思路 1d、软失误 3d、Stage0→1 4d、Stage1→2 7d |
+| 各池按总积分升序 | 逾期度 + 顽固度降序 | 逾期越久、概念/思路跌落越多越优先 |
+| 先基础→易错，困难按积分补充 | 池间顺序不变；困难仅在两池用尽且不足 `MIN_PAGES` 时兜底 | 困难池默认不出题 |
+| 「正确」仅累计积分 | Stage 0→1→2→3 状态流转 | 基础 2 次 / 易错困难 3 次 / 纯软失误 2 次正确毕业 |
+| 旧模板 5 列（1/-1/0） | 双模：6 列「错误类型」优先，5 列回退 | 旧数据仍可解析；6 列非空时第 3 列不覆盖 |
+| 无报表 | 可选思源进度报表 | 报表文档按 ID + 标题双重排除，写入失败不影响 PDF |
+
+## 仍须保持的回归
+
+旧模板解析未被破坏，以下函数仍存在且通过单元测试：
+
+- `parse_latest_date()`：从「录入与练习日期」取最新日期；
+- `parse_score_table()`：旧总积分表仍可读取（供兼容/排查，不参与新选卷）；
+- `QuestionItem` 的 7 元组下标契约（`item[4]` / `item[5]` / `item[6]`）不变；
+- 渲染层 `renderer.py` 未改：题卡样式、双栏等高、分页完整性、⭐ 困难标识保持原样。
+
+## 新回归命令
+
+```bash
+/home/deep/miniconda3/envs/note/bin/python -m unittest discover -s tests -v
+```
+
+离线测试覆盖：模板 6.1 / 04 双模解析、无积分标题、标签清洗与优先级、空白占位行、
+录入日期兜底、状态机全路径、冷却跳过、逾期排序、困难兜底、报表内容与故障隔离、防误扫。
+
+真实出卷（需思源可连）仍以 `python main.py` 验证：两份 PDF 成功、卷面序号连续、
+无跨页/越底、报表写入失败不阻断 PDF。
