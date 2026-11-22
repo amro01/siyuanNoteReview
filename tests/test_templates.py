@@ -15,6 +15,7 @@ from parser import (
     parse_document_title,
     parse_latest_date,
     parse_practice_table,
+    parse_practice_table_with_warnings,
 )
 
 
@@ -134,15 +135,19 @@ class PracticeTableTests(unittest.TestCase):
         records = parse_practice_table(md)
         self.assertEqual(records[1].result, RESULT_CALC)
 
-    def test_unrecognized_sixth_column_does_not_fall_back_to_third(self):
+    def test_unrecognized_sixth_column_falls_back_to_valid_third(self):
         md = """||录入与练习日期|对错|积分|总积分|错误类型|
 | --- | --- | --- | --- | --- | --- |
 |录入||-|-1|-1|思路|
 |练习|2026年4月10日|1|-1|-1|未分类|
 """
-        records = parse_practice_table(md)
-        # 第 6 列非空但无法识别时，不回退读取第 3 列。
-        self.assertEqual(len(records), 1)
+        records, warnings = parse_practice_table_with_warnings(md)
+        # v3.1：非法标签告警 + 第 3 列合法数字回退，整行不丢失。
+        self.assertEqual([r.result for r in records],
+                         [RESULT_THINKING, RESULT_CORRECT])
+        self.assertEqual(len(warnings), 1)
+        self.assertTrue(warnings[0].counted)
+        self.assertEqual(warnings[0].raw_text, "未分类")
 
     def test_entry_row_defaults_to_thinking_and_uses_created_date(self):
         md = """||录入与练习日期|对错|积分|总积分|错误类型|

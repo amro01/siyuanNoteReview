@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 
@@ -358,6 +358,38 @@ class PracticeRecord(NamedTuple):
     kind: str
 
 
+@dataclass(frozen=True)
+class InvalidTagWarning:
+    """第 6 列「错误类型」出现无法识别标签时的结构化告警。"""
+
+    doc_id: str
+    doc_title: str
+    line_no: int                       # 文档内 1-based 行号
+    practice_date: Optional[date]      # 该行解析出的练习日期（缺失为 None）
+    raw_text: str                      # 清洗后的非法标签原文
+    fallback_result: Optional[str] = None  # 第 3 列合法 1/-1/0 的映射结果
+    counted: bool = False              # 是否最终计入状态机
+    reason: str = ""                   # 未计入时的原因（缺日期等）
+
+    @property
+    def date_label(self) -> str:
+        return self.practice_date.isoformat() if self.practice_date else "无日期"
+
+    def format_console(self) -> str:
+        title = shorten_title(self.doc_title) if self.doc_title else self.doc_id
+        if self.counted:
+            handling = (f"已回退第 3 列「对错」→ {self.fallback_result}，"
+                        f"本行按该结果计入状态机")
+        else:
+            reason = self.reason or "第 3 列也无合法 1 / -1 / 0"
+            handling = f"{reason}，该行未计入状态机"
+        return (f"[WARNING] 非法错误类型标签：{title} (({self.doc_id}))"
+                f"（{self.date_label} / 第 {self.line_no} 行）"
+                f"原文本「{self.raw_text}」未匹配标准值；{handling}。"
+                f"请在思源中打开该文档第 {self.line_no} 行修正为："
+                f"{' / '.join(STANDARD_RESULTS)}")
+
+
 def clean_result_cell(value) -> str:
     """
     清洗表格结果单元格：剥离 IAL、HTML <span>、零宽空格、# 号与多余空白。
@@ -419,6 +451,39 @@ def normalize_result(value) -> Optional[str]:
     return None
 
 
+def match_standard_result(value) -> Optional[str]:
+    """
+    第 6 列「错误类型」的严格匹配：清洗后必须恰好是 5 个标准标签之一。
+
+    多个标签用空白分隔时，要求**每个 token 都是标准值**，再按严重程度取主结果；
+    任何拼写偏差（如「概念不清」「粗心」「概念生疏 粗心」）都返回 None，
+    由调用方产生 InvalidTagWarning，绝不静默降级为同义词。
+    """
+    text = clean_result_cell(value)
+    if _is_blank_result_text(text):
+        return None
+    tokens = text.split()
+    if tokens and all(token in STANDARD_RESULTS for token in tokens):
+        return max(tokens, key=lambda r: RESULT_PRIORITY[r])
+    return None
+
+
+_LEGACY_NUMERIC_RESULTS = {
+    "1": RESULT_CORRECT,
+    "+1": RESULT_CORRECT,
+    "-1": RESULT_THINKING,
+    "−1": RESULT_THINKING,   # U+2212
+    "－1": RESULT_THINKING,  # 全角减号
+    "0": RESULT_CALC,
+    "0.0": RESULT_CALC,
+}
+
+
+def _legacy_numeric_result(value) -> Optional[str]:
+    """第 3 列「对错」仅接受旧模板合法数字 1 / -1 / 0（含全角/正号写法）。"""
+    return _LEGACY_NUMERIC_RESULTS.get(clean_result_cell(value))
+
+
 def _coerce_date(value) -> Optional[date]:
     """把 datetime / date / 思源时间戳（20261121160830 或毫秒整数）转为 date。"""
     if value is None:
@@ -453,17 +518,21 @@ def _coerce_date(value) -> Optional[date]:
     return None
 
 
-def _table_blocks(md_source: str) -> List[List[str]]:
-    blocks: List[List[str]] = []
+def _table_blocks(md_source: str) -> List[Tuple[int, List[str]]]:
+    """按表格块切分，返回 (首行行号, 行列表)，行号为 1-based 文档行号。"""
+    blocks: List[Tuple[int, List[str]]] = []
     current: List[str] = []
-    for line in (md_source or "").splitlines():
+    start_line = 1
+    for line_no, line in enumerate((md_source or "").splitlines(), 1):
         if line.strip().startswith("|"):
+            if not current:
+                start_line = line_no
             current.append(line)
         elif current:
-            blocks.append(current)
+            blocks.append((start_line, current))
             current = []
     if current:
-        blocks.append(current)
+        blocks.append((start_line, current))
     return blocks
 
 
@@ -471,32 +540,33 @@ def _is_separator_row(line: str) -> bool:
     return bool(re.fullmatch(r'[\s|:\-]+', line or "")) and "-" in (line or "")
 
 
-def parse_practice_table(md_source, created_date=None, today=None) -> List[PracticeRecord]:
+def parse_practice_table_with_warnings(md_source, created_date=None, today=None,
+                                       doc_id="", doc_title=""
+                                       ) -> Tuple[List[PracticeRecord], List[InvalidTagWarning]]:
     """
-    解析文档中的「录入与练习日期 / 对错 / 积分 / 总积分 / 错误类型」表。
+    解析练习时序表，并返回 (records, warnings)。
 
-    兼容：
-      - 6 列新模板（含「错误类型」）：第 6 列非空时**一律优先**，不回退第 3 列；
-      - 5 列旧模板：第 3 列 1 / -1 / 0 → 正确 / 思路 / 计算错误；
-      - 空白占位行（日期与结果均空）跳过；
-      - 「录入」行无日期：按最早练习日期 → 文档创建时间 → today 兜底；
-      - 「录入」行无结果或第 3 列为 `-`：视为以「思路」录入的 Stage 0 初始状态。
-
-    返回按表格顺序排列的 PracticeRecord 列表。
+    第 6 列「错误类型」采用**严格匹配**：清洗后必须是 5 个标准标签之一。
+    非空但无法识别时：
+      - 记录一条 InvalidTagWarning（文档 / 行号 / 日期 / 清洗后的原文）；
+      - 若第 3 列「对错」是合法 1 / -1 / 0，回退按该列参与状态计算；
+      - 第 3 列也无效（或练习行缺日期）时跳过该行，告警标记未计入状态机。
     """
     if not md_source:
-        return []
+        return [], []
 
     target_lines = None
-    for block in _table_blocks(md_source):
+    block_start = 1
+    for start_line, block in _table_blocks(md_source):
         for line in block:
             if "录入与练习日期" in line and "总积分" in line:
                 target_lines = block
+                block_start = start_line
                 break
         if target_lines is not None:
             break
     if target_lines is None:
-        return []
+        return [], []
 
     header_idx = next(
         (i for i, line in enumerate(target_lines)
@@ -516,10 +586,12 @@ def parse_practice_table(md_source, created_date=None, today=None) -> List[Pract
     result_idx = find_col("对错")
     error_idx = find_col("错误类型")
     if date_idx is None:
-        return []
+        return [], []
 
     rows = []
-    for line in target_lines[header_idx + 1:]:
+    data_start = header_idx + 1
+    for offset, line in enumerate(target_lines[data_start:]):
+        line_no = block_start + data_start + offset
         if _is_separator_row(line):
             continue
         parts = line.split("|")
@@ -545,7 +617,9 @@ def parse_practice_table(md_source, created_date=None, today=None) -> List[Pract
         if kind == "练习" and row_date is None and _is_blank_result_text(clean_result_cell(error_raw)) \
                 and _is_blank_result_text(clean_result_cell(old_raw)):
             continue
-        if kind not in ("录入", "练习") and row_date is None:
+        if kind not in ("录入", "练习") and row_date is None \
+                and _is_blank_result_text(clean_result_cell(error_raw)):
+            # 完全空白且无行类型的占位行才丢弃；非空标签（哪怕拼错）留给告警环节。
             continue
 
         rows.append({
@@ -553,6 +627,7 @@ def parse_practice_table(md_source, created_date=None, today=None) -> List[Pract
             "date": row_date,
             "error_raw": error_raw,
             "old_raw": old_raw,
+            "line_no": line_no,
         })
 
     practice_dates = [r["date"] for r in rows if r["kind"] == "练习" and r["date"] is not None]
@@ -561,13 +636,34 @@ def parse_practice_table(md_source, created_date=None, today=None) -> List[Pract
     fallback_created = _coerce_date(created_date)
 
     records: List[PracticeRecord] = []
+    warnings: List[InvalidTagWarning] = []
     for row in rows:
         error_clean = clean_result_cell(row["error_raw"])
+        warning: Optional[InvalidTagWarning] = None
         if not _is_blank_result_text(error_clean):
-            # 第 6 列非空：以它为准，即使第 3 列有值也不覆盖（即便无法识别也不回退）。
-            result = normalize_result(error_clean)
+            result = match_standard_result(error_clean)
+            if result is None:
+                fallback = _legacy_numeric_result(row["old_raw"])
+                warning = InvalidTagWarning(
+                    doc_id=doc_id,
+                    doc_title=doc_title,
+                    line_no=row["line_no"],
+                    practice_date=row["date"],
+                    raw_text=error_clean,
+                    fallback_result=fallback,
+                )
+                result = fallback
         else:
             result = normalize_result(row["old_raw"])
+
+        if result is None:
+            if warning is not None:
+                # 非法标签且第 3 列无合法 1/-1/0：跳过本行（录入行也不再默认按思路）。
+                warnings.append(warning)
+                continue
+            # 第 6 列为空且旧模板第 3 列也无结果：沿用旧行为。
+            if row["kind"] != "录入":
+                continue
 
         if row["kind"] == "录入":
             if result is None:
@@ -575,12 +671,33 @@ def parse_practice_table(md_source, created_date=None, today=None) -> List[Pract
             rec_date = row["date"] or earliest_practice or fallback_created or fallback_today
         else:
             rec_date = row["date"]
-            if rec_date is None or result is None:
+            if rec_date is None:
+                if warning is not None:
+                    warnings.append(replace(warning, reason="缺少练习日期"))
                 continue
         records.append(PracticeRecord(rec_date, result, row["kind"]))
+        if warning is not None:
+            warnings.append(replace(warning, counted=True))
 
     # 稳定排序：日期升序；同日时“录入”始终在“练习”之前。
     records.sort(key=lambda r: (r.date, 0 if r.kind == "录入" else 1))
+    return records, warnings
+
+
+def parse_practice_table(md_source, created_date=None, today=None,
+                         doc_id="", doc_title="", warnings=None) -> List[PracticeRecord]:
+    """
+    兼容入口：只返回 PracticeRecord 列表。
+
+    需要结构化告警时用 parse_practice_table_with_warnings()；也可以传入
+    `warnings` 列表，本函数会把 InvalidTagWarning 追加进去。
+    """
+    records, found = parse_practice_table_with_warnings(
+        md_source, created_date=created_date, today=today,
+        doc_id=doc_id, doc_title=doc_title,
+    )
+    if warnings is not None:
+        warnings.extend(found)
     return records
 
 
@@ -754,6 +871,7 @@ class QuestionProfile:
     state: PracticeState
     md: str = ""
     created_date: Optional[date] = None
+    tag_warnings: Tuple[InvalidTagWarning, ...] = ()
 
     def short_title(self) -> str:
         return shorten_title(self.title)
@@ -762,7 +880,11 @@ class QuestionProfile:
 def build_question_profile(doc_id: str, title: str, md: str,
                            created_date=None, today=None) -> QuestionProfile:
     category = classify_document(title)
-    history = tuple(parse_practice_table(md, created_date=created_date, today=today))
+    records, warnings = parse_practice_table_with_warnings(
+        md, created_date=created_date, today=today,
+        doc_id=doc_id, doc_title=title,
+    )
+    history = tuple(records)
     state = compute_state(history, category)
     return QuestionProfile(
         doc_id=doc_id,
@@ -772,6 +894,7 @@ def build_question_profile(doc_id: str, title: str, md: str,
         state=state,
         md=md or "",
         created_date=_coerce_date(created_date),
+        tag_warnings=tuple(warnings),
     )
 
 

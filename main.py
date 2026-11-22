@@ -137,6 +137,8 @@ def collect_documents(cfg, today=None):
             profile = build_question_profile(doc_id, title, md or "",
                                              created_date=created, today=today)
             profiles.append(profile)
+            for warning in profile.tag_warnings:
+                print(f"\033[93m   {warning.format_console()}\033[0m")
             state = profile.state
             last = state.last_result or "无"
             print(f"   📄 {name} → {short}  [{cat}]  "

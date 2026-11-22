@@ -48,6 +48,40 @@ def _stage_label(profile: QuestionProfile) -> str:
     return STAGE_LABELS[min(3, max(0, profile.state.stage))]
 
 
+def _collect_tag_warnings(profiles: Sequence[QuestionProfile]) -> List:
+    """汇总本次扫描到的非法标签告警（保留扫描顺序）。"""
+    warnings = []
+    for p in profiles:
+        warnings.extend(getattr(p, "tag_warnings", ()) or ())
+    return warnings
+
+
+def _tag_warning_lines(warnings: Sequence) -> List[str]:
+    """报表最顶部的「异常标签待修正」区块；无告警时返回空列表。"""
+    if not warnings:
+        return []
+    lines = [
+        "## 0. 异常标签待修正",
+        "",
+        f"> ⚠️ 检测到 **{len(warnings)} 条**第 6 列「错误类型」标签无法识别（拼写必须精确匹配 5 个标准值）。"
+        "请点击下方文档进入思源，按「日期 / 行号」定位修正。",
+        "",
+        "| 文档 | 日期 / 行号 | 写错的标签 | 本次处理 |",
+        "| --- | --- | --- | --- |",
+    ]
+    for w in warnings:
+        title = _md_cell(shorten_title(w.doc_title)) if w.doc_title else w.doc_id
+        when = f"{w.date_label} / 第 {w.line_no} 行"
+        if w.counted:
+            handling = f"已回退第 3 列 → {w.fallback_result}"
+        else:
+            handling = "未计入状态机" + (f"（{w.reason}）" if w.reason else "")
+        lines.append(
+            f"| [[{title}]] (({w.doc_id})) | {when} | `{_md_cell(w.raw_text)}` | {handling} |"
+        )
+    return lines
+
+
 def _result_distribution(profiles: Sequence[QuestionProfile], since: Optional[date]) -> Counter:
     counts: Counter = Counter()
     for p in profiles:
@@ -120,6 +154,12 @@ def build_report_markdown(profiles: Sequence[QuestionProfile], cfg=None,
     lines.append("")
     lines.append(f"> 自动生成于 {today.isoformat()}；每次运行全量覆盖，请勿手工编辑。")
     lines.append("")
+
+    tag_warnings = _collect_tag_warnings(profiles)
+    warning_lines = _tag_warning_lines(tag_warnings)
+    if warning_lines:
+        lines.extend(warning_lines)
+        lines.append("")
 
     # ---- 1. 状态快照 ----
     lines.append("## 1. 题库状态快照")
