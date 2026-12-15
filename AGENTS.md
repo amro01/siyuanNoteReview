@@ -93,10 +93,18 @@
 - 现方案：每张卡带 `id` 与结束哨兵 `id-end`，渲染后读 `page.anchors`（值为 `(x1,y1,x2,y2)`，取 `y1`）：
   - 起始页 ≠ 结束页 → 被拆到多页；
   - 结束 y + 偏移 > `PAGE_CONTENT_BOTTOM_PX` → 越过内容区下沿；
-  - 判不合格时：图片上限 ×0.75（下限 60px）→ 仍不行则 `.dense`（8.5pt/1.35、隐藏作答留白）→ 再无解抛 `LayoutError`，
-    **不写出任何 PDF**。绝不输出被截断的成品。
-- 循环重建 HTML 最多 `MAX_FIT_ITERATIONS + 1` 轮；因此 `parser.get_image_size()` 必须保留**按路径缓存**，
-  否则每轮都重新解码同一批 PNG。
+  - 判不合格时逐级降级：半栏题先退化为通栏（`state.force_full`，不改卷面顺序与编号）→ 纯文字题作答留白按 ×0.5 压缩
+    → 图片上限 ×0.75（下限 60px）→ `.dense`（8.5pt/1.35、隐藏作答留白）→ 仍超过整页 A4 的极端题才允许跨页拆分
+    （`.allow-split`，覆盖 `break-inside: avoid`）并向 `state.warnings` 写入明确告警；常规题卡仍绝不跨页截断。
+  - 留白迭代不收敛或锚点持续失效仍抛 `LayoutError` 且**不写出 PDF**；错误信息必须包含卷面题号、来源 `DSxxxx: xx`、
+    完整标题、思源文档 ID、实测卡片高度与单页可用高度（`_format_unit_desc`）。
+- 循环重建 HTML 最多 `MAX_FIT_ITERATIONS + 1` 轮（当前 32，需覆盖留白/图片/字号/通栏/跨页各阶段）；
+  因此 `parser.get_image_size()` 必须保留**按路径缓存**，否则每轮都重新解码同一批 PNG。
+- **双栏等高测量必须线性**：`.q-title` 的 2mm 间距用 `padding-bottom` 而不是 `margin-bottom`，
+  否则 `.q-pad` 在 0 与 >0 之间切换时 margin 折叠会让测量高度出现 2mm 阶跃，pad 在两卡间来回振荡直到耗尽迭代
+  （2026-12-15 实测 24 题练习卷因此报“未知题目”而答案卷正常）。半栏卡始终输出 `.q-pad`（即使 0px）。
+- 错误/告警不能只传空 key 回退成“未知题目”：`LayoutState.units` 必须登记每题 `UnitInfo`，
+  `_format_layout_error` 无显式 key 时也要回退到已记录题目或留白不稳定 key。
 - `.compact-grid` 时代的教训：把 `break-inside: avoid` 放在整张表上，多行双栏表会被当成不可分割整体从而溢页；
   分片单元必须是**行**。
 - **通栏包装块 `.full-width` 禁止再加 `break-inside/page-break-inside: avoid`**（2026-10-21 实测回归）：
@@ -146,8 +154,10 @@
 | 用 `height: 100%` 代替 pad 注浆 | 卡片底边参差（201.5mm vs 84.3mm），等高与图片居中同时失效 |
 | 去掉 `body { margin: 0 }` | 内容区变 185.8mm，双栏与通栏边沿整体内缩 2.1mm，对齐断言全部失败 |
 | 把哨兵移回卡片末尾 | pad 计算在 `min-height` 生效时发散，最终 `LayoutError` 或卡片不等高 |
-| 去掉 `get_image_size()` 缓存 | 适配最多 11 轮，每轮重建 HTML 都会重新解码同一批 PNG（本库资产 288 张），出卷无谓变慢 |
-| 去掉 `LayoutError` 兜底（改为允许拆页） | 题目/图片会在页边界被切断，违背“绝不输出被截断 PDF”的目标 |
+| 去掉 `get_image_size()` 缓存 | 适配最多 33 轮，每轮重建 HTML 都会重新解码同一批 PNG（本库资产 288 张），出卷无谓变慢 |
+| 对所有题放开 `break-inside`（而非仅极端题 `.allow-split`） | 常规题/图片会在页边界被切断，违背“常规题卡不跨页截断”的目标 |
+| 去掉 `LayoutError` 兜底 | 留白不收敛/锚点缺失时无法定位具体题目，可能静默产出错误版面 |
+| `.q-title` 改回 `margin-bottom` | 双栏 pad 从 0 变正时高度阶跃 2mm，两卡 pad 反复振荡，24 题练习卷整体编译失败且报“未知题目” |
 | 把 `break-inside: avoid` 放回整张双栏表 | 多行表被当作整体，溢出页面后仍被切开 |
 | 给 `.full-width` 包装块加回 `break-inside: avoid` | WeasyPrint 69 把包装块撑成整页高（1046.9px）：首页只剩卷头，之后每张通栏卡独占一页（7 题从 2 页膨胀到 5 页） |
 
@@ -198,8 +208,10 @@ python main.py
 - `report.py`：`build_report_markdown()`（状态快照/到期/趋势/红榜）、`write_report()`（全量覆盖 + 故障隔离）、
   `is_report_document()`（按 ID + 标题双重防误扫）。
 - `renderer.py`：`_CSS_BASE`（含 `body{margin:0}`）、`_html_image_tag()`（只缩不放）、
-  `_html_build_question_body(pad_px, end_html)`、`_layout_order()`（唯一顺序来源）、
+  `_html_build_question_body(pad_px, end_html, spacer_scale)`、`_layout_order()`（唯一顺序来源）、
   `generate_html_practice()`（inline-block 行 / 连续编号 / `.compact-row` 成员写入 `state.rows`；
   通栏 `.full-width` 包装块**不设** `break-inside: avoid`）、
   `generate_html_answer()`（复用同一顺序与编号）、`_collect_anchor_points()`、`_layout_problems()`、
-  `_update_row_pads()`（等高注浆）、`fit_document()`（收缩循环）、`compile_with_layout()`（唯一出口，失败不落盘）。
+  `_update_row_pads()`（等高注浆）、`_adapt_overflowing_key()`（逐级降级/跨页兜底）、
+  `_format_unit_desc()`（题目标识+实测高度）、`fit_document()`（收敛循环）、
+  `compile_with_layout()`（唯一出口，失败不落盘；成功时附带 `state.warnings`）。

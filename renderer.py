@@ -58,10 +58,24 @@ PAGE_CONTENT_BOTTOM_PX = PAGE_MARGIN_MM * 96 / 25.4 + PAGE_CONTENT_HEIGHT_PX  # 
 INITIAL_IMAGE_MAX_HEIGHT_PX = 0.8 * A4_HEIGHT_MM * 96 / 25.4              # ≈ 898.0
 MIN_IMAGE_MAX_HEIGHT_PX = 60.0
 IMAGE_CAP_SHRINK = 0.75
-MAX_FIT_ITERATIONS = 10
+SPACER_SHRINK = 0.5
+# 每轮可能依次触发作答留白压缩 / 图片收缩（约 10 轮从 898px 降到 60px）/
+# 紧凑字号 / 双栏退化通栏 / 跨页兜底，迭代上限需覆盖这些阶段。
+MAX_FIT_ITERATIONS = 32
+PAGE_TOP_PX = PAGE_MARGIN_MM * 96 / 25.4
 # 半栏题卡内哨兵位于卡片 padding 之前：padding-bottom 2mm + 1px 边框即到卡底的距离。
 # 取偏大值，宁可稍严也不让卡片越过内容区下边界。
 CARD_BOTTOM_SLOP_PX = 2 * 96 / 25.4 + 1.0
+
+
+@dataclass
+class UnitInfo:
+    """题目标识：错误信息与跨页告警必须能定位到具体题目。"""
+    index: int
+    key: str
+    doc_id: str
+    title: str
+    source: str
 
 
 @dataclass
@@ -71,7 +85,7 @@ class LayoutState:
     image_caps: Dict[str, float] = field(default_factory=dict)
     dense: Set[str] = field(default_factory=set)
     has_images: Dict[str, bool] = field(default_factory=dict)
-    labels: Dict[str, str] = field(default_factory=dict)
+    units: Dict[str, UnitInfo] = field(default_factory=dict)
     # 双栏等高：同排较矮题卡在标题后 / 正文后各补 pad 像素，使两卡等高、图片居中
     pads: Dict[str, float] = field(default_factory=dict)
     # 双栏行成员：(左 key, 右 key 或 None)，由 generate_html_practice 填充
@@ -79,6 +93,16 @@ class LayoutState:
     # 每题用于判定的结束哨兵 id 与哨兵到卡片下边缘的固定偏差（px）
     end_keys: Dict[str, str] = field(default_factory=dict)
     bottom_slop: Dict[str, float] = field(default_factory=dict)
+    # 当前渲染中该题是否实际采用半栏布局（force_full 退化后为 False）
+    is_compact: Dict[str, bool] = field(default_factory=dict)
+    # 自适应状态：作答留白压缩比例、半栏退化通栏、极端卡片允许跨页
+    spacer_scales: Dict[str, float] = field(default_factory=dict)
+    force_full: Set[str] = field(default_factory=set)
+    allow_split: Set[str] = field(default_factory=set)
+    # 最近一轮实测卡片高度（px），用于错误信息与告警
+    measured_heights: Dict[str, float] = field(default_factory=dict)
+    warnings: List[str] = field(default_factory=list)
+    pad_unstable_keys: Set[str] = field(default_factory=set)
 
 
 class LayoutError(RuntimeError):
@@ -164,7 +188,8 @@ def _html_escape(text):
     return html.escape(text, quote=True)
 
 
-def _html_build_question_body(item, idx, is_compact=False, pad_px=0.0, end_html=""):
+def _html_build_question_body(item, idx, is_compact=False, pad_px=0.0, end_html="",
+                              spacer_scale=1.0):
     """
     构建单道题目的 HTML 内容字符串（不含外层容器标签）。
     返回 (html_content, has_images) 元组。
@@ -188,9 +213,11 @@ def _html_build_question_body(item, idx, is_compact=False, pad_px=0.0, end_html=
     # 标题
     parts.append(f'<div class="q-title">{idx}. {_html_escape(display_title)}</div>')
 
-    pad_tag = (f'<div class="q-pad" style="height: {pad_px:.1f}px;"></div>'
-               if pad_px > 0 else "")
-    if pad_tag:
+    # 半栏卡始终输出 q-pad（即使当前为 0），保证高度随 pad 线性变化；
+    # 标题间距已改用 padding，不再出现 margin 折叠阶跃。
+    pad_tag = f'<div class="q-pad" style="height: {pad_px:.1f}px;"></div>'
+    emit_pad = is_compact or pad_px > 0
+    if emit_pad:
         parts.append(pad_tag)
 
     # 题目文本
@@ -218,13 +245,14 @@ def _html_build_question_body(item, idx, is_compact=False, pad_px=0.0, end_html=
             if para:
                 text_lines += math.ceil(len(para) / chars_per_line)
         spacer_lines = max(4, math.ceil(text_lines * 0.8) + 2)
-        spacer_height = spacer_lines * 30
-        parts.append(f'<div class="q-spacer" style="height: {spacer_height}px; width: 100%; display: block; color: transparent;">&nbsp;</div>')
+        spacer_height = max(0.0, spacer_lines * 30 * spacer_scale)
+        if spacer_height > 0:
+            parts.append(f'<div class="q-spacer" style="height: {spacer_height:.1f}px; width: 100%; display: block; color: transparent;">&nbsp;</div>')
 
     if end_html:
         parts.append(end_html)
 
-    if pad_tag:
+    if emit_pad:
         parts.append(pad_tag)
 
     return "\n".join(parts), has_images
@@ -234,8 +262,16 @@ def _unit_key(prefix, idx):
     return f"{prefix}-{idx}"
 
 
-def _unit_label(idx, title):
-    return f"{idx}. {format_question_title(title)}"
+def _unit_info(idx, key, item):
+    doc_id = item[0] if len(item) > 0 else ""
+    title = item[1] if len(item) > 1 else ""
+    return UnitInfo(
+        index=idx,
+        key=key,
+        doc_id=doc_id,
+        title=title,
+        source=format_question_title(title),
+    )
 
 
 def _end_sentinel(key):
@@ -338,7 +374,10 @@ def generate_html_practice(selected_items, current_time_str, target_folders_str,
         font-weight: bold;
         font-size: 12pt;
         font-family: "Noto Sans CJK SC", "WenQuanYi Micro Hei", "Microsoft YaHei", "微软雅黑", "STHeiti", sans-serif;
-        margin-bottom: 2mm;
+        /* 用 padding 代替 margin-bottom：margin 会与后续块折叠，导致 q-pad
+           从 0 变成 >0 时高度出现 2mm 阶跃，双栏等高测量无法收敛。 */
+        margin-bottom: 0;
+        padding-bottom: 2mm;
     }}
     .question-card .q-text {{
         margin-bottom: 1mm;
@@ -362,12 +401,21 @@ def generate_html_practice(selected_items, current_time_str, target_folders_str,
     }}
     .question-card.dense .q-title {{ font-size: 10pt; }}
     .question-card.dense .q-spacer {{ height: 0 !important; }}
+    /* 兜底：压缩留白/图片与 dense 后仍高于整页 A4 的极端题，允许跨页拆分并告警 */
+    .question-card.allow-split {{
+        break-inside: auto;
+        page-break-inside: auto;
+    }}
     @media print {{
         /* 通栏包装块不参与 avoid（见上方 .full-width 注释）；仅行与卡片防断裂。 */
         .compact-row,
         .question-card {{
             break-inside: avoid;
             page-break-inside: avoid;
+        }}
+        .question-card.allow-split {{
+            break-inside: auto;
+            page-break-inside: auto;
         }}
     }}
     """
@@ -380,6 +428,36 @@ def generate_html_practice(selected_items, current_time_str, target_folders_str,
     pending_cards = []
     pending_keys = []
 
+    # 顺序策略：先紧凑拼版，再通栏；卷面序号在顺序确定后按视觉顺序重新编号。
+    # force_full 只改变题卡宽度（退化通栏），不改变视觉顺序与卷面题号。
+    plan = []
+    for vis, (item, is_compact) in enumerate(_layout_order(selected_items), 1):
+        key = _unit_key("q", vis)
+        effective_compact = is_compact and key not in state.force_full
+        plan.append((vis, key, item, effective_compact))
+        state.is_compact[key] = effective_compact
+        state.units[key] = _unit_info(vis, key, item)
+
+    # 预先确定双栏配对成员：只有真正成对的题才允许使用等高 pad。
+    preview_rows = []
+    pending_preview = []
+    for _vis, key, _item, eff_compact in plan:
+        if eff_compact:
+            pending_preview.append(key)
+            if len(pending_preview) == 2:
+                preview_rows.append((pending_preview[0], pending_preview[1]))
+                pending_preview.clear()
+        elif pending_preview:
+            preview_rows.append((pending_preview[0], None))
+            pending_preview.clear()
+    if pending_preview:
+        preview_rows.append((pending_preview[0], None))
+    paired_keys = {k for left, right in preview_rows if right
+                   for k in (left, right)}
+    for stale_key in list(state.pads):
+        if stale_key not in paired_keys:
+            del state.pads[stale_key]
+
     def flush_row():
         """输出一行双栏（单数时右格留空），并记录该行成员供等高测量使用。"""
         if not pending_cards:
@@ -391,20 +469,19 @@ def generate_html_practice(selected_items, current_time_str, target_folders_str,
         pending_cards.clear()
         pending_keys.clear()
 
-    # 顺序策略：先紧凑拼版，再通栏；卷面序号在顺序确定后按视觉顺序重新编号。
-    for vis, (item, is_compact) in enumerate(_layout_order(selected_items), 1):
-        key = _unit_key("q", vis)
+    for vis, key, item, is_compact in plan:
         cap = state.image_caps.setdefault(key, INITIAL_IMAGE_MAX_HEIGHT_PX)
         pad = state.pads.get(key, 0.0)
         # 半栏题的结束哨兵放正文末尾（不受 pad / min-height 影响）；通栏题放包装块之后
         end_html = _end_sentinel(key) if is_compact else ""
         html_body, has_images = _html_build_question_body(
-            item, vis, is_compact=is_compact, pad_px=pad, end_html=end_html)
+            item, vis, is_compact=is_compact, pad_px=pad, end_html=end_html,
+            spacer_scale=state.spacer_scales.get(key, 1.0))
         state.has_images[key] = has_images
-        state.labels[key] = _unit_label(vis, item[1])
         dense_cls = " dense" if key in state.dense else ""
+        split_cls = " allow-split" if key in state.allow_split else ""
 
-        card_open = (f'<div class="question-card{dense_cls}" id="{key}" '
+        card_open = (f'<div class="question-card{dense_cls}{split_cls}" id="{key}" '
                      f'style="--img-max-h: {cap:.1f}px;">{html_body}')
 
         if is_compact:
@@ -503,10 +580,18 @@ def generate_html_answer(selected_items, current_time_str, target_folders_str,
         padding: 1.5mm 2mm;
     }}
     .answer-card.dense .a-title {{ font-size: 10pt; }}
+    .answer-card.allow-split {{
+        break-inside: auto;
+        page-break-inside: auto;
+    }}
     @media print {{
         .answer-card {{
             break-inside: avoid;
             page-break-inside: avoid;
+        }}
+        .answer-card.allow-split {{
+            break-inside: auto;
+            page-break-inside: auto;
         }}
     }}
     """
@@ -546,13 +631,15 @@ def generate_html_answer(selected_items, current_time_str, target_folders_str,
         key = _unit_key("a", vis)
         cap = state.image_caps.setdefault(key, INITIAL_IMAGE_MAX_HEIGHT_PX)
         state.has_images[key] = has_images
-        state.labels[key] = _unit_label(vis, item[1])
+        state.units[key] = _unit_info(vis, key, item)
+        state.is_compact[key] = False
         state.end_keys[key] = f"{key}-end"
         state.bottom_slop[key] = 0.0
         dense_cls = " dense" if key in state.dense else ""
+        split_cls = " allow-split" if key in state.allow_split else ""
 
         card = (
-            f'<div class="answer-card{dense_cls}" id="{key}" '
+            f'<div class="answer-card{dense_cls}{split_cls}" id="{key}" '
             f'style="--img-max-h: {cap:.1f}px;">{"".join(card_parts)}</div>'
         )
         body_parts.append(f'{card}{_end_sentinel(key)}')
@@ -584,12 +671,35 @@ def _collect_anchor_points(doc):
     return points
 
 
+def _measured_height(points, state, key):
+    """跨页时按页跨度折算卡片实际高度（CSS px），锚点缺失返回 None。"""
+    start = points.get(key)
+    end = points.get(state.end_keys.get(key, f"{key}-end"))
+    if start is None or end is None:
+        return None
+    if start[0] == end[0]:
+        return end[1] - start[1]
+    page_span = end[0] - start[0]
+    return ((PAGE_CONTENT_BOTTOM_PX - start[1])
+            + max(0, page_span - 1) * PAGE_CONTENT_HEIGHT_PX
+            + (end[1] - PAGE_TOP_PX))
+
+
+def _record_measurements(points, state):
+    for key in state.has_images:
+        height = _measured_height(points, state, key)
+        if height is not None:
+            state.measured_heights[key] = height
+
+
 def _layout_problems(doc, state, points=None):
     """返回在单页内放不下的题目 key 列表（跨页 / 越出内容区底部 / 锚点缺失）。"""
     if points is None:
         points = _collect_anchor_points(doc)
     bad = []
     for key in state.has_images:
+        if key in state.allow_split:
+            continue
         start = points.get(key)
         end = points.get(state.end_keys.get(key, f"{key}-end"))
         if start is None or end is None:
@@ -606,9 +716,9 @@ def _update_row_pads(points, state):
     让同一双栏行的两张卡等高：测量两卡当前高度差，把差值的一半各补到较矮卡的
     标题之后与正文之后，使圆角底边对齐、图片落在剩余留白中间。
 
-    返回是否有 pad 变化（有则需再渲染一轮）。
+    返回发生变化的 key 列表（非空则需再渲染一轮）。
     """
-    changed = False
+    changed = []
     for left, right in state.rows:
         if right is None:
             continue
@@ -627,13 +737,81 @@ def _update_row_pads(points, state):
             new_pad = max(0.0, (target - height) / 2.0)
             if abs(new_pad - state.pads.get(key, 0.0)) > 0.5:
                 state.pads[key] = new_pad
-                changed = True
+                changed.append(key)
     return changed
 
 
-def _format_layout_error(state, keys):
-    labels = [state.labels.get(k, k) for k in keys]
-    return "无法在 A4 单页内完整排版：" + ("；".join(labels) or "未知题目")
+def _format_unit_desc(state, key):
+    info = state.units.get(key)
+    if info is not None:
+        desc = (f"第 {info.index} 题｜来源 {info.source}｜标题 {info.title}"
+                f"｜文档 ID {info.doc_id}")
+    else:
+        desc = f"题目锚点 {key}（未记录题目元数据）"
+    height = state.measured_heights.get(key)
+    if height is not None:
+        desc += (f"｜卡片高度 {height:.1f}px / 单页可用高度 "
+                 f"{PAGE_CONTENT_HEIGHT_PX:.1f}px")
+    return desc
+
+
+def _format_layout_error(state, keys, reason=""):
+    unique_keys = list(dict.fromkeys(keys))
+    if not unique_keys:
+        unique_keys = list(state.pad_unstable_keys) or list(state.units)
+    details = "；".join(_format_unit_desc(state, key) for key in unique_keys)
+    prefix = "无法在 A4 单页内完整排版"
+    if reason:
+        prefix += f"（{reason}）"
+    if not details:
+        details = "具体题目信息缺失"
+    return f"{prefix}：{details}"
+
+
+def _format_split_warning(state, key):
+    return (f"{_format_unit_desc(state, key)}："
+            f"压缩作答留白、收缩图片与紧凑字号后仍超过单页，已允许该题跨页拆分")
+
+
+def _adapt_overflowing_key(state, key):
+    """
+    对单张超页卡逐级降级，返回是否产生了状态变化：
+      1) 半栏卡 → 退化为通栏（去掉同行等高约束，文本行数减半）；
+      2) 纯文字卡按比例压缩作答留白，直至 0；
+      3) 含图卡收缩图片 max-height（只缩不放，保持纵横比）；
+      4) 启用 dense 紧凑字号；
+      5) 仍无解 → 允许该极端题跨页拆分并记录警告（不再让整卷编译失败）。
+    """
+    if state.is_compact.get(key, False) and key not in state.force_full:
+        state.force_full.add(key)
+        state.pads.pop(key, None)
+        return True
+
+    if not state.has_images.get(key):
+        scale = state.spacer_scales.get(key, 1.0)
+        if scale > 0:
+            state.spacer_scales[key] = (
+                0.0 if scale <= SPACER_SHRINK else scale * SPACER_SHRINK
+            )
+            return True
+
+    if state.has_images.get(key):
+        cap = state.image_caps.get(key, INITIAL_IMAGE_MAX_HEIGHT_PX)
+        if cap > MIN_IMAGE_MAX_HEIGHT_PX:
+            state.image_caps[key] = max(
+                MIN_IMAGE_MAX_HEIGHT_PX, cap * IMAGE_CAP_SHRINK
+            )
+            return True
+
+    if key not in state.dense:
+        state.dense.add(key)
+        return True
+
+    if key not in state.allow_split:
+        state.allow_split.add(key)
+        state.warnings.append(_format_split_warning(state, key))
+        return True
+    return False
 
 
 def fit_document(build_html: Callable[[LayoutState], str]):
@@ -642,9 +820,12 @@ def fit_document(build_html: Callable[[LayoutState], str]):
 
     每轮流程：
       1. 无跨页/越底问题 → 计算双栏等高留白；留白稳定即返回结果；
-      2. 仍有问题 → 有图片且上限未到下限的按 IMAGE_CAP_SHRINK 收缩，
-         否则启用 dense（紧凑字号 + 隐藏作答留白）；
-      3. 已 dense 仍不满足 → LayoutError（不输出被截断的 PDF）。
+      2. 仍有问题 → 对问题题按级降级（半栏→通栏、压缩作答留白、
+         收缩图片 max-height、dense 紧凑字号）；
+      3. 极端题压缩后仍超过整页 A4 → 允许跨页拆分并写入 state.warnings，
+         其余常规题卡仍保持不跨页；
+      4. 留白迭代不收敛或锚点持续失效 → LayoutError（带题号/来源/标题/文档 ID/
+         实测高度，不输出被截断的 PDF）。
 
     参数：
       build_html: (LayoutState) -> str，用给定状态重建完整 HTML。
@@ -652,28 +833,32 @@ def fit_document(build_html: Callable[[LayoutState], str]):
       (weasyprint.document.Document, LayoutState)
     """
     state = LayoutState()
-    for attempt in range(MAX_FIT_ITERATIONS + 1):
+    max_attempts = MAX_FIT_ITERATIONS + 1
+    for attempt in range(max_attempts):
         doc = HTML(string=build_html(state)).render()
         points = _collect_anchor_points(doc)
+        _record_measurements(points, state)
         problems = _layout_problems(doc, state, points)
         if not problems:
-            if not _update_row_pads(points, state):
+            changed = _update_row_pads(points, state)
+            if not changed:
+                state.pad_unstable_keys.clear()
                 return doc, state
+            if attempt == max_attempts - 1:
+                state.pad_unstable_keys = set(changed)
+                raise LayoutError(_format_layout_error(
+                    state, changed, reason="双栏等高留白未收敛"))
             continue
-        if attempt == MAX_FIT_ITERATIONS:
+        if attempt == max_attempts - 1:
             raise LayoutError(_format_layout_error(state, problems))
+        progressed = False
         for key in problems:
-            if key in state.dense:
-                raise LayoutError(_format_layout_error(state, [key]))
-            if state.has_images.get(key):
-                cap = state.image_caps.get(key, INITIAL_IMAGE_MAX_HEIGHT_PX)
-                if cap > MIN_IMAGE_MAX_HEIGHT_PX:
-                    state.image_caps[key] = max(
-                        MIN_IMAGE_MAX_HEIGHT_PX, cap * IMAGE_CAP_SHRINK
-                    )
-                    continue
-            state.dense.add(key)
-    raise LayoutError(_format_layout_error(state, []))
+            if _adapt_overflowing_key(state, key):
+                progressed = True
+        if not progressed:
+            raise LayoutError(_format_layout_error(state, problems))
+    raise LayoutError(_format_layout_error(
+        state, list(state.units), reason="适配迭代耗尽"))
 
 
 # ============================================================
@@ -694,9 +879,14 @@ def compile_with_layout(build_html, output_pdf_path):
         return False, "❌ WeasyPrint 未安装。请运行: pip install weasyprint"
 
     try:
-        doc, _state = fit_document(build_html)
+        doc, layout_state = fit_document(build_html)
         doc.write_pdf(output_pdf_path, font_config=FontConfiguration())
-        return True, f"✅ PDF 生成成功: {output_pdf_path}（{len(doc.pages)} 页）"
+        message = f"✅ PDF 生成成功: {output_pdf_path}（{len(doc.pages)} 页）"
+        if layout_state.warnings:
+            message += "\n" + "\n".join(
+                f"   ⚠️ {warning}" for warning in layout_state.warnings
+            )
+        return True, message
     except LayoutError as e:
         return False, f"❌ 排版失败: {e}"
     except Exception as e:
