@@ -29,11 +29,13 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 from siyuan_api import map_image_path, _image_data_uri
 from parser import (
     A4_HEIGHT_MM,
+    CARD_BORDER_PX,
+    CARD_PADDING_X_MM,
     GRID_GUTTER_MM,
     PAGE_MARGIN_MM,
     estimate_compact_height,
     format_question_title,
-    image_natural_width_px,
+    get_image_metrics,
     is_compact_item,
     parse_answer,
 )
@@ -156,19 +158,25 @@ def _html_image_tag(api_image_path, max_width="100%"):
     图片高度上限走 CSS 变量 --img-max-h（由题卡内联样式按 LayoutState 注入），
     未注入时回退 80vh，保证单独使用该函数时行为不变。
 
-    缩放规则：max-width = min(容器上限, 自然宽度)，自然宽度按截图采集倍率
-    （SCREENSHOT_DPI）折算，因此图片只缩不放 —— 2x 截图的字号不会被放大成
-    巨型字，也不会在窄栏里被强行撑满；height: auto 保证等比。
+    缩放规则：max-width = min(容器上限, 自然宽度)，自然宽度由字号归一化
+    分析结果（裁边后像素宽 × 目标字高折算倍率）给出；低置信度/功能关闭时
+    回退到默认 SCREENSHOT_DPI 折算，因此图片只缩不放；height: auto 保证等比。
+    若存在裁边缓存图，优先使用独立渲染缓存目录中的裁边副本（原附件只读）。
     """
-    natural_px = image_natural_width_px(api_image_path)
+    metrics = get_image_metrics(api_image_path)
+    natural_px = metrics.natural_width_px if metrics is not None else None
     max_width_css = (f"min({max_width}, {natural_px:.0f}px)"
                      if natural_px else max_width)
     style = (f'max-width: {max_width_css}; height: auto; '
              f'max-height: var(--img-max-h, 80vh); '
              f'object-fit: contain; display: block; margin: 4px auto;')
 
-    phys = map_image_path(api_image_path)
-    if phys is not None:
+    phys = None
+    if metrics is not None and metrics.crop_path and os.path.isfile(metrics.crop_path):
+        phys = metrics.crop_path
+    if phys is None:
+        phys = map_image_path(api_image_path)
+    if phys is not None and os.path.isfile(phys):
         abs_path = os.path.abspath(phys)
         # 使用 file:// 协议嵌入本地图片，URL-encode 路径中的特殊字符（中文、空格等）
         abs_path_encoded = urllib.parse.quote(abs_path, safe='/:@!*()')
@@ -359,8 +367,8 @@ def generate_html_practice(selected_items, current_time_str, target_folders_str,
     }}
     /* 单道题目的容器 */
     .question-card {{
-        padding: 2mm 3mm;
-        border: 1px solid #ddd;
+        padding: 2mm {CARD_PADDING_X_MM:g}mm;
+        border: {CARD_BORDER_PX:g}px solid #ddd;
         border-radius: 2mm;
         background: #fafafa;
         /* 用 min-height 确保卡片不会收缩到 0 高度 */
@@ -433,6 +441,10 @@ def generate_html_practice(selected_items, current_time_str, target_folders_str,
     plan = []
     for vis, (item, is_compact) in enumerate(_layout_order(selected_items), 1):
         key = _unit_key("q", vis)
+        # 宽图按目标字号判定为通栏时显式记入 force_full（与超页退化共用同一标记，
+        # 仅影响题卡宽度/排版，不改变视觉顺序与卷面题号）。
+        if not is_compact and len(item) > 5 and item[5]:
+            state.force_full.add(key)
         effective_compact = is_compact and key not in state.force_full
         plan.append((vis, key, item, effective_compact))
         state.is_compact[key] = effective_compact

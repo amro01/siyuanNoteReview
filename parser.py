@@ -27,6 +27,7 @@ from datetime import date, datetime
 from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import config as config_module
+import image_analysis
 from siyuan_api import get_block_kramdown, _get_pil_image, _HAS_PIL
 
 
@@ -1104,10 +1105,28 @@ GRID_GUTTER_MM = 6                                             # 双栏单元格
 SCREENSHOT_DPI = 192.0
 
 # 宽度阈值（占 A4 内容区宽度）：≤60% 一律半栏；>65% 才给通栏；60~65% 保守按半栏。
+# 仅在字号归一化功能关闭时沿用旧判定；开启时按「目标字高期望宽度」动态判定。
 COMPACT_MAX_WIDTH_RATIO = 0.60
 FULL_WIDTH_MIN_RATIO = 0.65
 # 无图片时的文本行数上限（纯文字题才看行数）
 COMPACT_MAX_TEXT_LINES = 4
+
+# 题卡与双栏几何（与 renderer CSS 保持同源）：
+# 半栏列宽 = (内容区宽 - 栏间距) / 2；图片可用宽度还需扣除题卡左右 padding 与边框。
+CARD_PADDING_X_MM = 3.0
+CARD_BORDER_PX = 1.0
+HALF_COLUMN_WIDTH_MM = (PAGE_CONTENT_WIDTH_MM - GRID_GUTTER_MM) / 2
+HALF_IMAGE_MAX_WIDTH_MM = (
+    HALF_COLUMN_WIDTH_MM
+    - 2 * CARD_PADDING_X_MM
+    - 2 * CARD_BORDER_PX * 25.4 / 96.0
+)   # ≈ 85.47mm
+# 半栏内允许的图片宽度压缩容忍度：超过该比例就把题升为通栏，
+# 避免为了塞进双栏把目标字号压成蚂蚁。
+HALF_WIDTH_SHRINK_TOLERANCE = 0.12
+HALF_FORCE_FULL_WIDTH_MM = HALF_IMAGE_MAX_WIDTH_MM / (
+    1.0 - HALF_WIDTH_SHRINK_TOLERANCE
+)   # ≈ 97.13mm
 
 _IMAGE_SIZE_CACHE: dict = {}
 
@@ -1135,12 +1154,41 @@ def get_image_size(api_image_path):
     return size
 
 
+def get_image_metrics(api_image_path):
+    """返回图片字号归一化分析结果（带缓存）；失败返回 None。"""
+    cfg = _cfg()
+    return image_analysis.analyze_image(
+        api_image_path,
+        cfg=cfg,
+        screenshot_dpi=SCREENSHOT_DPI,
+    )
+
+
+def clear_image_caches():
+    """清空图片尺寸与字号分析内存缓存（测试/配置重载使用）。"""
+    _IMAGE_SIZE_CACHE.clear()
+    image_analysis.clear_cache()
+
+
 def image_natural_width_px(api_image_path):
-    """图片在 CSS 中的自然显示宽度（px）：像素宽按 SCREENSHOT_DPI 折算。"""
-    size = get_image_size(api_image_path)
-    if size is None:
+    """
+    图片在 CSS 中的自然显示宽度（px）。
+
+    开启字号归一化时，宽度 = 裁边后像素宽 × 目标字高折算倍率；
+    低置信度/功能关闭时回退到默认 SCREENSHOT_DPI 折算，并保持「只缩不放」。
+    """
+    metrics = get_image_metrics(api_image_path)
+    if metrics is None:
         return None
-    return size[0] * 96.0 / SCREENSHOT_DPI
+    return metrics.natural_width_px
+
+
+def image_expected_width_mm(api_image_path):
+    """图片按目标字高折算后的期望印刷宽度（mm）；取不到返回 None。"""
+    metrics = get_image_metrics(api_image_path)
+    if metrics is None:
+        return None
+    return metrics.expected_width_mm
 
 
 def image_width_ratio(api_image_path):
@@ -1156,10 +1204,11 @@ def is_compact_item(item):
     判断题目是否放入半栏（可与另一道题并排）。
 
     规则（宽度优先）：
-      - 有图片：取各图自然宽度占比的最大值；
-                  ≤ COMPACT_MAX_WIDTH_RATIO（60%）→ 半栏（一律，不再看行数）；
-                  > FULL_WIDTH_MIN_RATIO（65%）→ 通栏；
-                  60%~65% 之间 → 半栏（宁可在半栏内微缩，也不放通栏）。
+      - 开启字号归一化（默认）：
+        按目标字号算出每张图的期望印刷宽度；若放入半栏会被容器压缩超过
+        HALF_WIDTH_SHRINK_TOLERANCE（12%），即期望宽度 > HALF_FORCE_FULL_WIDTH_MM
+        （≈97.1mm），则升为通栏；否则半栏。
+      - 关闭归一化（兼容旧行为）：沿用 60%/65% 页宽阈值。
       - 无图片：非空文本行数 ≤ COMPACT_MAX_TEXT_LINES → 半栏，否则通栏。
       - 图片尺寸取不到 / Pillow 缺失 → 通栏（保守，避免宽图塞进半栏）。
     """
@@ -1169,6 +1218,18 @@ def is_compact_item(item):
     if not images:
         text_lines = len([l for l in text.split("\n") if l.strip()]) if text else 0
         return text_lines <= COMPACT_MAX_TEXT_LINES
+
+    cfg = _cfg()
+    normalization_enabled = bool(getattr(
+        cfg, "image_text_normalization_enabled", True))
+    if normalization_enabled:
+        for img_path in images:
+            expected_mm = image_expected_width_mm(img_path)
+            if expected_mm is None:
+                return False
+            if expected_mm > HALF_FORCE_FULL_WIDTH_MM:
+                return False
+        return True
 
     max_ratio = 0.0
     for img_path in images:
@@ -1190,7 +1251,7 @@ def estimate_compact_height(item):
     text = item[4] if len(item) > 4 else ""
     images = item[5] if len(item) > 5 else []
 
-    half_width_px = (PAGE_CONTENT_WIDTH_MM - GRID_GUTTER_MM) / 2 * 96 / 25.4   # ≈ 348
+    half_width_px = HALF_IMAGE_MAX_WIDTH_MM * 96 / 25.4   # ≈ 323
     # 卡片内边距 + 标题（12pt 粗体 + 2mm 下边距）
     h = 8.0 + 26.0
 
@@ -1203,13 +1264,12 @@ def estimate_compact_height(item):
         h += max(4, math.ceil(text_lines * 0.8) + 2) * 30
 
     for img_path in images:
-        size = get_image_size(img_path)
-        if size is None:
+        metrics = get_image_metrics(img_path)
+        if metrics is None:
             h += 200.0
             continue
-        w_px, h_px = size
-        natural_w = w_px * 96.0 / SCREENSHOT_DPI
-        natural_h = h_px * 96.0 / SCREENSHOT_DPI
+        natural_w = metrics.natural_width_px
+        natural_h = metrics.natural_height_px
         scale = min(1.0, half_width_px / natural_w) if natural_w > 0 else 1.0
         h += natural_h * scale + 8.0   # 图片上下 margin 各 4px
     return h

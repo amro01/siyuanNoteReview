@@ -59,6 +59,10 @@ DEFAULT_REPORT_RECENT_DAYS = 14
 DEFAULT_REPORT_TOP_N = 10
 DEFAULT_REPORT_FUTURE_DAYS = 7
 
+# ---- 截图字号自适应归一化默认值 ----
+DEFAULT_IMAGE_TEXT_NORMALIZATION_ENABLED = True
+DEFAULT_IMAGE_TARGET_TEXT_PT = 13.0
+
 # ============================================================
 #  config.json 键名 ↔ Config 字段（唯一权威映射）
 # ============================================================
@@ -104,6 +108,9 @@ CONFIG_KEY_TO_FIELD = {
     "REPORT_RECENT_DAYS": "report_recent_days",
     "REPORT_TOP_N": "report_top_n",
     "REPORT_FUTURE_DAYS": "report_future_days",
+    # 截图字号自适应归一化
+    "IMAGE_TEXT_NORMALIZATION_ENABLED": "image_text_normalization_enabled",
+    "IMAGE_TARGET_TEXT_PT": "image_target_text_pt",
 }
 
 REQUIRED_CONFIG_KEYS = (
@@ -181,6 +188,10 @@ class Config:
     report_recent_days: int = DEFAULT_REPORT_RECENT_DAYS
     report_top_n: int = DEFAULT_REPORT_TOP_N
     report_future_days: int = DEFAULT_REPORT_FUTURE_DAYS
+
+    # 截图字号自适应归一化
+    image_text_normalization_enabled: bool = DEFAULT_IMAGE_TEXT_NORMALIZATION_ENABLED
+    image_target_text_pt: float = DEFAULT_IMAGE_TARGET_TEXT_PT
 
     @property
     def headers(self) -> Dict[str, str]:
@@ -332,6 +343,11 @@ def load_config(config_path: str = "config.json") -> Config:
         report_top_n=_as_int(cfg.get("REPORT_TOP_N"), DEFAULT_REPORT_TOP_N),
         report_future_days=_as_int(
             cfg.get("REPORT_FUTURE_DAYS"), DEFAULT_REPORT_FUTURE_DAYS),
+        image_text_normalization_enabled=_as_bool(
+            cfg.get("IMAGE_TEXT_NORMALIZATION_ENABLED"),
+            DEFAULT_IMAGE_TEXT_NORMALIZATION_ENABLED),
+        image_target_text_pt=_as_float(
+            cfg.get("IMAGE_TARGET_TEXT_PT"), DEFAULT_IMAGE_TARGET_TEXT_PT),
     )
 
 
